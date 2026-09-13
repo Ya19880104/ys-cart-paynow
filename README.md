@@ -2,10 +2,12 @@
 
 External PayNow logistics provider for YS CART.
 
+**v1.1.12 | Bundled YS Plugin Hub Client 2.0.7**
+
 ## Requirements
 
 - WordPress 6.0+
-- PHP 8.1+
+- PHP 8.2+
 - YS CART 2.48.4+
 
 ## Provider contract

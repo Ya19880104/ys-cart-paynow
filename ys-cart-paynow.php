@@ -3,17 +3,17 @@
  * Plugin Name: YS CART - PayNow
  * Plugin URI: https://github.com/Ya19880104/ys-cart-paynow
  * Description: Adds PayNow logistics methods to YS CART as an external provider plugin.
- * Version: 1.1.11
+ * Version: 1.1.12
  * Author: YangSheep
  * Author URI: https://yangsheep.com.tw
- * Requires PHP: 8.1
+ * Requires PHP: 8.2
  * Requires Plugins: ys-cart
  * Text Domain: ys-cart-paynow
  */
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'YS_CART_PAYNOW_VERSION', '1.1.11' );
+define( 'YS_CART_PAYNOW_VERSION', '1.1.12' );
 define( 'YS_CART_PAYNOW_FILE', __FILE__ );
 define( 'YS_CART_PAYNOW_DIR', plugin_dir_path( __FILE__ ) );
 define( 'YS_CART_PAYNOW_URL', plugin_dir_url( __FILE__ ) );

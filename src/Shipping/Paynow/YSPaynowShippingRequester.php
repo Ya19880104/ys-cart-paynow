@@ -1,315 +1,206 @@
 <?php
-/**
- * PayNow 物流 API 請求器
- *
- * 負責與 PayNow 物流 API 通訊，包含建立物流單、查詢狀態、取消、取得列印 URL。
- * 使用 wp_remote_post() 搭配 AES 加密進行安全通訊。
- *
- * @package YangSheep\YSCartPaynow\Shipping\Paynow
- */
 
 namespace YangSheep\YSCartPaynow\Shipping\Paynow;
 
 defined( 'ABSPATH' ) || exit;
 
-use YangSheep\Ecommerce\Utils\YSCrypto;
-use YangSheep\Ecommerce\Utils\YSLogger;
+use YangSheep\Ecommerce\Models\YSOrder;
+use YangSheep\Ecommerce\YSEcommerce;
 
+/** PayNow 物流的建單、查詢、取消與列印；不寫訂單／標籤狀態。 */
 class YSPaynowShippingRequester {
+	private const PRINT_PATHS = [
+		'01' => '/api/Order711', '03' => '/api/OrderFamiC2C', '05' => '/api/OrderHiLife',
+		'02' => '/Member/Order/Print711bulkLabel', '21' => '/Member/Order/Print711FreezingC2CLabel',
+		'22' => '/Member/Order/Print711FreezingB2CLabel', '04' => '/Member/Order/PrintFamiB2CLabel',
+		'23' => '/Member/Order/PrintFamiFreezingC2CLabel', '24' => '/Member/Order/PrintFamiFreezingB2CLabel',
+		'06' => '/Member/Order/PrintBlackCatLabel', '36' => '/Member/Order/PrintBlackCatLabel',
+	];
 
-    /**
-     * API 端點路徑
-     */
-    private const ENDPOINT_CREATE = '/create';
-    private const ENDPOINT_QUERY  = '/query';
-    private const ENDPOINT_CANCEL = '/cancel';
-    private const ENDPOINT_PRINT  = '/print';
+	public function __construct( private YSPaynowShipping $shipping ) {}
 
-    /**
-     * PayNow 物流實例（提供加密金鑰與 API URL）
-     *
-     * @var YSPaynowShipping
-     */
-    private YSPaynowShipping $shipping;
+	public function create_order( array $order_data ): array {
+		$order_data = self::supplement_order_data( $order_data );
+		$account = $this->shipping->get_user_account();
+		$api = $this->shipping->get_apicode();
+		$order_no = self::text( $order_data['merchant_trade_no'] ?? $order_data['order_number'] ?? '' );
+		$amount = $order_data['product_amount'] ?? null;
+		$service = $this->shipping->get_service_code();
+		if ( '' === $account || '' === $api || '' === $order_no || ! is_scalar( $amount ) || ! is_numeric( $amount ) || (float) $amount < 0 || ! isset( self::PRINT_PATHS[ $service ] ) ) { return self::failure( __( '物流建單資料或商店設定不完整。', 'ys-cart-paynow' ) ); }
+		$description = preg_replace( '/[^A-Za-z0-9 \p{Han}]+/u', '', self::text( $order_data['product_name'] ?? '' ) );
+		if ( null === $description || ! function_exists( 'mb_substr' ) ) { return self::failure( __( '物流商品描述無法編碼。', 'ys-cart-paynow' ) ); }
+		$params = [
+			'user_account' => $account, 'apicode' => $api, 'OrderNo' => $order_no,
+			'Logistic_service' => $service, 'Description' => mb_substr( $description, 0, 25 ),
+			'DeliverMode' => self::is_cod( $order_data ) ? '01' : '02', 'TotalAmount' => $amount,
+			'PassCode' => YSPaynowProtocol::pass_code( $account, $order_no, $amount, $api ), 'EC' => 'WooCommerce',
+			'Receiver_Name' => self::text( $order_data['receiver_name'] ?? '' ),
+			'Receiver_Phone' => self::text( $order_data['receiver_phone'] ?? '' ),
+			'Receiver_Email' => self::text( $order_data['receiver_email'] ?? '' ),
+			'Sender_Name' => self::text( $order_data['sender_name'] ?? '' ),
+			'Sender_Phone' => self::text( $order_data['sender_phone'] ?? '' ),
+			'Sender_Email' => self::text( $order_data['sender_email'] ?? '' ),
+			'Sender_address' => self::text( $order_data['sender_zipcode'] ?? '' ) . self::text( $order_data['sender_address'] ?? '' ), 'Remark' => '',
+		];
+		if ( 'cvs' === $this->shipping->get_type() ) {
+			$params['receiver_storeid'] = self::text( $order_data['receiver_store_id'] ?? '' );
+			$params['receiver_storename'] = self::text( $order_data['receiver_store_name'] ?? '' );
+			$params['Receiver_address'] = self::text( $order_data['receiver_store_address'] ?? $order_data['receiver_address'] ?? '' );
+			$params['return_storeid'] = '';
+			if ( '23' === $service && '' !== self::text( $order_data['ReservedNo'] ?? '' ) ) { $params['ReservedNo'] = self::text( $order_data['ReservedNo'] ); }
+		} else {
+			$params['Receiver_address'] = self::text( $order_data['receiver_zipcode'] ?? '' ) . self::text( $order_data['receiver_address'] ?? '' );
+			$params['receiver_storeid'] = ''; $params['receiver_storename'] = ''; $params['return_storeid'] = '';
+		}
+		if ( in_array( $service, [ '06', '36' ], true ) ) {
+			$temperature = $order_data['delivery_type'] ?? $order_data['temperature_code'] ?? ( method_exists( $this->shipping, 'get_temperature_code' ) ? $this->shipping->get_temperature_code() : '0001' );
+			foreach ( [ 'weight', 'goods_weight' ] as $weight_key ) {
+				if ( array_key_exists( $weight_key, $order_data ) && ( ! is_scalar( $order_data[ $weight_key ] ) || ! is_numeric( $order_data[ $weight_key ] ) || ! is_finite( (float) $order_data[ $weight_key ] ) || (float) $order_data[ $weight_key ] <= 0 ) ) { return self::failure( __( '包裹重量無法確認，未送出物流建單。', 'ys-cart-paynow' ) ); }
+			}
+			$params['DeliveryType'] = self::text( $temperature );
+			$params['Weight'] = self::text( $order_data['weight'] ?? $order_data['goods_weight'] ?? '5' );
+			foreach ( [ 'Length' => [ 'length', '5' ], 'Width' => [ 'width', '5' ], 'Height' => [ 'height', '4' ], 'Deadline' => [ 'deadline', '3' ] ] as $key => $spec ) { $params[ $key ] = self::text( $order_data[ $spec[0] ] ?? $spec[1] ); }
+		}
+		$params = apply_filters( 'ys_ec_paynow_shipping_create_params', $params, $order_data );
+		if ( ! is_array( $params ) || ( $params['OrderNo'] ?? null ) !== $order_no || ( $params['TotalAmount'] ?? null ) !== $amount || ( $params['Logistic_service'] ?? null ) !== $service ) { return self::failure( __( '物流建單識別或金額已變更，未送出。', 'ys-cart-paynow' ) ); }
+		$encrypted = YSPaynowProtocol::encrypt_order( $params );
+		if ( '' === $encrypted ) { return self::failure( __( '物流請求加密失敗。', 'ys-cart-paynow' ) ); }
+		$response = $this->request( '/api/Orderapi/Add_Order', 'POST', [ 'JsonOrder' => $encrypted ] );
+		if ( ! $response['success'] ) { return $response; }
+		$data = json_decode( $response['body'], true );
+		if ( ! is_array( $data ) || 'F' === ( $data['Status'] ?? null ) || '' === self::text( $data['LogisticNumber'] ?? '' ) ) { return self::failure( __( 'PayNow 未確認物流單建立成功。', 'ys-cart-paynow' ) ); }
+		if ( isset( $data['OrderNo'] ) && self::text( $data['OrderNo'] ) !== $order_no ) { return self::failure( __( '物流回覆的訂單編號不符。', 'ys-cart-paynow' ) ); }
+		$data = self::without_secrets( $data, $api );
+		$data['OrderNo'] = $order_no;
+		$data['TotalAmount'] = $amount;
+		return [ 'success' => true, 'label_id' => self::text( $data['LogisticNumber'] ), 'provider_trade_no' => self::text( $data['LogisticNumber'] ), 'tracking_no' => self::text( $data['paymentno'] ?? $data['LogisticNumber'] ), 'merchant_trade_no' => $order_no, 'logistics_subtype' => $service, 'cvs_payment_no' => self::text( $data['paymentno'] ?? '' ), 'cvs_validation_no' => self::text( $data['validationno'] ?? '' ), 'status' => 'created', 'raw_response' => $data, 'raw' => $data ];
+	}
 
-    /**
-     * 建構子
-     *
-     * @param YSPaynowShipping $shipping PayNow 物流實例
-     */
-    public function __construct( YSPaynowShipping $shipping ) {
-        $this->shipping = $shipping;
-    }
+	public function query_status( string $label_id, array $context = [] ): array {
+		if ( '' === $label_id || ( isset( $context['provider_trade_no'] ) && $context['provider_trade_no'] !== $label_id ) || ( isset( $context['provider'] ) && 'paynow' !== $context['provider'] ) ) { return self::failure( __( '物流查詢資料不符。', 'ys-cart-paynow' ) ); }
+		$response = $this->request( '/api/Orderapi/Get_Order_Info?LogisticNumber=' . rawurlencode( $label_id ) . '&sno=1', 'GET' );
+		if ( ! $response['success'] ) { return $response; }
+		$data = json_decode( $response['body'], true );
+		if ( ! is_array( $data ) || ! empty( $data['ErrorMsg'] ) || 'F' === ( $data['Status'] ?? null ) ) { return self::failure( __( 'PayNow 未確認物流查詢結果。', 'ys-cart-paynow' ) ); }
+		$home = in_array( $this->shipping->get_service_code(), [ '06', '36' ], true );
+		$text = $home ? ( $data['Detail_Status_Description'] ?? $data['Delivery_Status'] ?? '' ) : ( $data['Delivery_Status'] ?? $data['Detail_Status_Description'] ?? '' );
+		if ( '' === self::text( $text ) && ! array_key_exists( 'LogisticNumber', $data ) ) { return self::failure( __( '物流查詢回覆缺少狀態。', 'ys-cart-paynow' ) ); }
+		if ( isset( $data['LogisticNumber'] ) && self::text( $data['LogisticNumber'] ) !== $label_id ) { return self::failure( __( '物流查詢回覆的單號不符。', 'ys-cart-paynow' ) ); }
+		return [ 'success' => true, 'status' => self::text( $data['PayNowLogisticCode'] ?? '' ), 'status_text' => self::text( $text ), 'tracking_no' => self::text( $data['paymentno'] ?? $label_id ), 'raw' => self::without_secrets( $data, $this->shipping->get_apicode() ) ];
+	}
 
-    /**
-     * 建立物流訂單
-     *
-     * @param array $order_data 訂單資料
-     *   - order_id:        int    訂單 ID
-     *   - order_number:    string 訂單編號
-     *   - sender_name:     string 寄件人姓名
-     *   - sender_phone:    string 寄件人電話
-     *   - sender_zipcode:  string 寄件人郵遞區號
-     *   - sender_address:  string 寄件人地址
-     *   - receiver_name:   string 收件人姓名
-     *   - receiver_phone:  string 收件人電話
-     *   - receiver_store_id:    string 超商門市代號（CVS 專用）
-     *   - receiver_zipcode:     string 收件人郵遞區號（宅配專用）
-     *   - receiver_address:     string 收件人地址（宅配專用）
-     *   - product_name:    string 商品名稱
-     *   - product_amount:  int    商品金額
-     *   - temperature_code: string 溫層代碼（宅配專用）
-     * @return array 成功: [success => true, label_id, tracking_no, ...] 失敗: [success => false, message]
-     */
-    public function create_order( array $order_data ): array {
-        $params = [
-            'OrderNo'      => sanitize_text_field( $order_data['order_number'] ?? '' ),
-            'ServiceCode'  => $this->shipping->get_service_code(),
-            'SenderName'   => sanitize_text_field( $order_data['sender_name'] ?? '' ),
-            'SenderPhone'  => sanitize_text_field( $order_data['sender_phone'] ?? '' ),
-            'ReceiverName'  => sanitize_text_field( $order_data['receiver_name'] ?? '' ),
-            'ReceiverPhone' => sanitize_text_field( $order_data['receiver_phone'] ?? '' ),
-            'GoodsName'     => mb_substr( sanitize_text_field( $order_data['product_name'] ?? '' ), 0, 30 ),
-            'Amount'        => absint( $order_data['product_amount'] ?? 0 ),
-        ];
+	/** 新核心傳完整標籤 context；舊介面傳物流號時仍回 bool。 */
+	public function cancel_order( string|array $input ): bool|array {
+		$context = is_array( $input ) ? $input : [];
+		$number = self::text( is_array( $input ) ? ( $input['provider_trade_no'] ?? '' ) : $input );
+		$label = $this->bound_label( $number, $context );
+		$order = $label && class_exists( YSOrder::class ) ? YSOrder::find( (int) $label->order_id ) : null;
+		$original = $label && is_string( $label->raw_response ?? null ) ? json_decode( $label->raw_response, true ) : null;
+		$amount = is_array( $original ) && array_key_exists( 'TotalAmount', $original ) ? $original['TotalAmount'] : ( $order->total ?? null ); $ok = false;
+		if ( $label && is_scalar( $amount ) && is_numeric( $amount ) && (float) $amount >= 0 ) {
+			$response = $this->request( '/api/Orderapi/CancelOrder', 'DELETE', [ 'LogisticNumber' => $number, 'sno' => '1', 'PassCode' => YSPaynowProtocol::pass_code( $this->shipping->get_user_account(), $number, $amount, $this->shipping->get_apicode() ) ] );
+			if ( $response['success'] ) { $data = json_decode( $response['body'], true ); $ok = is_array( $data ) ? in_array( $data['Status'] ?? null, [ 'S', '0' ], true ) : 1 === preg_match( '/^(取消成功|訂單已取消)/u', trim( $response['body'] ) ); }
+		}
+		return is_array( $input ) ? [ 'success' => $ok, 'outcome' => $ok ? 'terminal_cancelled' : 'indeterminate', 'message' => $ok ? '' : __( '尚未確認物流單取消，請核對後再操作。', 'ys-cart-paynow' ) ] : $ok;
+	}
 
-        // 超商取貨需要門市代號
-        if ( $this->shipping->get_type() === 'cvs' ) {
-            $params['StoreID'] = sanitize_text_field( $order_data['receiver_store_id'] ?? '' );
-        } else {
-            // 宅配需要地址
-            $params['SenderZipCode']    = sanitize_text_field( $order_data['sender_zipcode'] ?? '' );
-            $params['SenderAddress']    = sanitize_text_field( $order_data['sender_address'] ?? '' );
-            $params['ReceiverZipCode']  = sanitize_text_field( $order_data['receiver_zipcode'] ?? '' );
-            $params['ReceiverAddress']  = sanitize_text_field( $order_data['receiver_address'] ?? '' );
+	public function get_print_url( string|array $label_ids, array $context = [] ): string {
+		$ids = is_array( $label_ids ) ? array_values( $label_ids ) : [ $label_ids ]; $service = $this->shipping->get_service_code();
+		if ( ! isset( self::PRINT_PATHS[ $service ] ) || empty( $ids ) ) { return ''; }
+		if ( ! in_array( $service, [ '01', '03', '05' ], true ) ) {
+			$form = $this->print_form_payload( $ids, $context );
+			if ( empty( $form ) || ! current_user_can( 'manage_options' ) || get_current_user_id() <= 0 ) { return ''; }
+			$token = wp_generate_password( 40, false, false );
+			if ( ! set_transient( 'ys_ec_paynow_print_' . hash( 'sha256', $token ), [ 'owner' => get_current_user_id(), 'form' => $form ], 5 * MINUTE_IN_SECONDS ) ) { return ''; }
+			return add_query_arg( [ 'print_token' => $token, '_wpnonce' => wp_create_nonce( 'wp_rest' ) ], rest_url( 'ys-ecommerce/v1/paynow/print' ) );
+		}
+		$orders = [];
+		foreach ( $ids as $id ) { if ( ! is_string( $id ) ) { return ''; } $label = $this->bound_label( $id, $this->print_context( $id, $context ) ); if ( ! $label || '' === self::text( $label->merchant_trade_no ?? '' ) ) { return ''; } $orders[] = (string) $label->merchant_trade_no; }
+		$response = $this->request( self::PRINT_PATHS[ $service ] . '?orderNumberStr=' . rawurlencode( implode( ',', $orders ) ) . '&user_account=' . rawurlencode( $this->shipping->get_user_account() ), 'GET', [], 30 );
+		if ( ! $response['success'] ) { return ''; }
+		$url = trim( $response['body'], '"' );
+		if ( str_starts_with( $url, '5,' ) || str_starts_with( $url, 'S,' ) ) { $url = substr( $url, 2 ); }
+		return self::valid_supplier_url( $url ) ? $url : '';
+	}
 
-            // 溫層代碼
-            if ( ! empty( $order_data['temperature_code'] ) ) {
-                $params['TempCode'] = sanitize_text_field( $order_data['temperature_code'] );
-            }
-        }
+	/** B2C／冷凍／黑貓維持瀏覽器 POST。 */
+	public function print_form_payload( string|array $label_ids, array $context = [] ): array {
+		$service = $this->shipping->get_service_code();
+		if ( ! isset( self::PRINT_PATHS[ $service ] ) || in_array( $service, [ '01', '03', '05' ], true ) ) { return []; }
+		$ids = is_array( $label_ids ) ? $label_ids : [ $label_ids ]; if ( empty( $ids ) ) { return []; } $numbers = [];
+		foreach ( $ids as $id ) { if ( ! is_string( $id ) || ! $this->bound_label( $id, $this->print_context( $id, $context ) ) ) { return []; } $numbers[] = $id . '_1'; }
+		return [ 'action' => $this->shipping->get_api_base_url() . self::PRINT_PATHS[ $service ], 'fields' => [ 'LogisticNumbers' => implode( ',', $numbers ) ] ];
+	}
 
-        /**
-         * 篩選建立物流訂單的參數
-         *
-         * @param array $params     請求參數
-         * @param array $order_data 原始訂單資料
-         */
-        $params = apply_filters( 'ys_ec_paynow_shipping_create_params', $params, $order_data );
+	public static function render_print_page( \WP_REST_Request $request ) {
+		$token = $request->get_param( 'print_token' );
+		if ( ! current_user_can( 'manage_options' ) || get_current_user_id() <= 0 || ! is_string( $token ) || ! preg_match( '/^[A-Za-z0-9]{40}$/D', $token ) || ! is_string( $request->get_param( '_wpnonce' ) ) || ! wp_verify_nonce( $request->get_param( '_wpnonce' ), 'wp_rest' ) ) { return new \WP_Error( 'paynow_print_forbidden', __( '列印連結驗證失敗，請重新操作。', 'ys-cart-paynow' ), [ 'status' => 403 ] ); }
+		$key = 'ys_ec_paynow_print_' . hash( 'sha256', $token ); $stored = get_transient( $key );
+		if ( ! is_array( $stored ) || ( $stored['owner'] ?? null ) !== get_current_user_id() || ! is_array( $stored['form'] ?? null ) ) { return new \WP_Error( 'paynow_print_expired', __( '列印連結已失效，請重新操作。', 'ys-cart-paynow' ), [ 'status' => 403 ] ); }
+		$form = $stored['form']; $path = wp_parse_url( $form['action'] ?? '', PHP_URL_PATH );
+		if ( ! self::valid_supplier_url( $form['action'] ?? '' ) || ! in_array( $path, array_values( array_diff_key( self::PRINT_PATHS, array_flip( [ '01', '03', '05' ] ) ) ), true ) || array_keys( $form['fields'] ?? [] ) !== [ 'LogisticNumbers' ] || ! is_string( $form['fields']['LogisticNumbers'] ) || ! delete_transient( $key ) ) { return new \WP_Error( 'paynow_print_invalid', __( '列印資料不完整，請重新操作。', 'ys-cart-paynow' ), [ 'status' => 400 ] ); }
+		$html = '<!doctype html><html><head><meta charset="UTF-8"><meta name="referrer" content="no-referrer"><title>' . esc_html( __( '開啟 PayNow 物流標籤', 'ys-cart-paynow' ) ) . '</title></head><body><form id="ys-paynow-print" method="post" action="' . esc_url( $form['action'] ) . '"><input type="hidden" name="LogisticNumbers" value="' . esc_attr( $form['fields']['LogisticNumbers'] ) . '"><button type="submit">' . esc_html( __( '前往列印物流標籤', 'ys-cart-paynow' ) ) . '</button></form><script>document.getElementById("ys-paynow-print").submit();</script></body></html>';
+		return new \WP_REST_Response( $html, 200, [ 'Content-Type' => 'text/html; charset=UTF-8', 'Cache-Control' => 'no-store, private', 'Referrer-Policy' => 'no-referrer' ] );
+	}
 
-        $response = $this->send_request( self::ENDPOINT_CREATE, $params );
+	private function request( string $path, string $method, #[\SensitiveParameter] array $body = [], int $timeout = 45 ): array {
+		$base = $this->shipping->get_api_base_url();
+		if ( ! in_array( $base, [ 'https://logistic.paynow.com.tw', 'https://testlogistic.paynow.com.tw' ], true ) || '' === $this->shipping->get_user_account() || '' === $this->shipping->get_apicode() ) { return self::failure( __( 'PayNow 商店設定不完整。', 'ys-cart-paynow' ) ); }
+		$args = [ 'method' => $method, 'timeout' => $timeout, 'httpversion' => '1.0', 'blocking' => true, 'headers' => [ 'Content-Type' => 'application/x-www-form-urlencoded' ] ];
+		if ( 'GET' !== $method ) { $args['body'] = $body; }
+		$response = wp_remote_request( $base . $path, $args );
+		if ( is_wp_error( $response ) || 200 !== wp_remote_retrieve_response_code( $response ) ) { return self::failure( __( 'PayNow 連線未完成，請核對物流單狀態後再操作。', 'ys-cart-paynow' ) ); }
+		return [ 'success' => true, 'body' => wp_remote_retrieve_body( $response ) ];
+	}
 
-        if ( ! $response['success'] ) {
-            return $response;
-        }
+	private function bound_label( string $number, array $context = [] ): ?object {
+		global $wpdb;
+		if ( '' === $number || ! isset( $wpdb ) || ! defined( 'YS_ECOMMERCE_TABLE_PREFIX' ) ) { return null; }
+		$table = $wpdb->prefix . YS_ECOMMERCE_TABLE_PREFIX . 'shipping_labels';
+		$rows = $wpdb->get_results( $wpdb->prepare( "SELECT * FROM {$table} WHERE provider_trade_no = %s AND provider = %s AND shipping_method = %s AND is_cancelled = 0 AND status <> 'cancelled' LIMIT 2", $number, 'paynow', $this->shipping->get_id() ) );
+		if ( '' !== (string) ( $wpdb->last_error ?? '' ) || ! is_array( $rows ) || 1 !== count( $rows ) ) { return null; }
+		$row = $rows[0];
+		foreach ( [ 'label_id' => 'id', 'order_id' => 'order_id', 'provider' => 'provider', 'provider_trade_no' => 'provider_trade_no', 'merchant_trade_no' => 'merchant_trade_no', 'shipping_method' => 'shipping_method' ] as $key => $column ) { if ( isset( $context[ $key ] ) && (string) $context[ $key ] !== (string) ( $row->$column ?? '' ) ) { return null; } }
+		return $row;
+	}
 
-        $data = $response['data'];
+	private function print_context( string $number, array $context ): array {
+		if ( ! isset( $context['labels'] ) ) { return $context; }
+		if ( ! is_array( $context['labels'] ) ) { return [ 'provider_trade_no' => '' ]; }
+		$matches = array_values( array_filter( $context['labels'], static fn( $row ) => is_array( $row ) && ( $row['provider_trade_no'] ?? null ) === $number ) );
+		return 1 === count( $matches ) ? $matches[0] : [ 'provider_trade_no' => '' ];
+	}
 
-        YSLogger::info( 'paynow_shipping', '物流單建立成功', [
-            'order_number' => $order_data['order_number'] ?? '',
-            'label_id'     => $data['ShipNo'] ?? '',
-        ] );
+	private static function valid_supplier_url( string $url ): bool {
+		return false !== filter_var( $url, FILTER_VALIDATE_URL ) && 'https' === wp_parse_url( $url, PHP_URL_SCHEME ) && in_array( wp_parse_url( $url, PHP_URL_HOST ), [ 'logistic.paynow.com.tw', 'testlogistic.paynow.com.tw' ], true ) && null === wp_parse_url( $url, PHP_URL_USER ) && null === wp_parse_url( $url, PHP_URL_PASS );
+	}
 
-        return [
-            'success'     => true,
-            'label_id'    => $data['ShipNo'] ?? '',
-            'tracking_no' => $data['TrackingNo'] ?? $data['ShipNo'] ?? '',
-            'status'      => $data['Status'] ?? '',
-            'raw'         => $data,
-        ];
-    }
-
-    /**
-     * 查詢物流狀態
-     *
-     * @param string $label_id 物流單號
-     * @return array 成功: [success => true, status, status_text, ...] 失敗: [success => false, message]
-     */
-    public function query_status( string $label_id ): array {
-        $params = [
-            'ShipNo' => sanitize_text_field( $label_id ),
-        ];
-
-        $response = $this->send_request( self::ENDPOINT_QUERY, $params );
-
-        if ( ! $response['success'] ) {
-            return $response;
-        }
-
-        $data = $response['data'];
-
-        return [
-            'success'     => true,
-            'status'      => $data['ShipStatus'] ?? '',
-            'status_text' => $data['ShipStatusMsg'] ?? '',
-            'tracking_no' => $data['TrackingNo'] ?? '',
-            'update_time' => $data['UpdateTime'] ?? '',
-            'raw'         => $data,
-        ];
-    }
-
-    /**
-     * 取消物流訂單
-     *
-     * @param string $label_id 物流單號
-     * @return bool 是否取消成功
-     */
-    public function cancel_order( string $label_id ): bool {
-        $params = [
-            'ShipNo' => sanitize_text_field( $label_id ),
-        ];
-
-        $response = $this->send_request( self::ENDPOINT_CANCEL, $params );
-
-        if ( $response['success'] ) {
-            YSLogger::info( 'paynow_shipping', '物流單取消成功', [
-                'label_id' => $label_id,
-            ] );
-        }
-
-        return $response['success'];
-    }
-
-    /**
-     * 取得列印 URL
-     *
-     * @param string|array $label_ids 單一或多個物流單號
-     * @return string 列印 URL，失敗回傳空字串
-     */
-    public function get_print_url( string|array $label_ids ): string {
-        if ( is_string( $label_ids ) ) {
-            $label_ids = [ $label_ids ];
-        }
-
-        $params = [
-            'ShipNo' => implode( ',', array_map( 'sanitize_text_field', $label_ids ) ),
-        ];
-
-        $response = $this->send_request( self::ENDPOINT_PRINT, $params );
-
-        if ( ! $response['success'] ) {
-            return '';
-        }
-
-        return $response['data']['PrintUrl'] ?? '';
-    }
-
-    // ─── 私有方法 ───
-
-    /**
-     * 發送 API 請求
-     *
-     * @param string $endpoint API 端點路徑
-     * @param array  $params   請求參數（明文）
-     * @return array [success => bool, data => array|null, message => string]
-     */
-    private function send_request( string $endpoint, array $params ): array {
-        $encrypted = $this->shipping->encrypt_request( $params );
-
-        if ( empty( $encrypted ) ) {
-            return [
-                'success' => false,
-                'data'    => null,
-                'message' => '請求加密失敗',
-            ];
-        }
-
-        $url = $this->shipping->get_api_base_url() . $endpoint;
-
-        YSLogger::debug( 'paynow_shipping', "發送請求至 {$endpoint}", [
-            'url'    => $url,
-            'params' => array_keys( $params ),
-        ] );
-
-        $response = wp_remote_post( $url, [
-            'timeout' => 30,
-            'headers' => [
-                'Content-Type' => 'application/x-www-form-urlencoded',
-            ],
-            'body'    => $encrypted,
-        ] );
-
-        if ( is_wp_error( $response ) ) {
-            $error_message = $response->get_error_message();
-            YSLogger::error( 'paynow_shipping', "HTTP 請求失敗：{$error_message}", [
-                'endpoint' => $endpoint,
-            ] );
-            return [
-                'success' => false,
-                'data'    => null,
-                'message' => "HTTP 請求失敗：{$error_message}",
-            ];
-        }
-
-        $http_code = wp_remote_retrieve_response_code( $response );
-        $body      = wp_remote_retrieve_body( $response );
-
-        if ( 200 !== $http_code ) {
-            YSLogger::error( 'paynow_shipping', "API 回應異常：HTTP {$http_code}", [
-                'endpoint' => $endpoint,
-                'body'     => mb_substr( $body, 0, 500 ),
-            ] );
-            return [
-                'success' => false,
-                'data'    => null,
-                'message' => "API 回應異常：HTTP {$http_code}",
-            ];
-        }
-
-        $json = json_decode( $body, true );
-
-        if ( ! is_array( $json ) ) {
-            YSLogger::error( 'paynow_shipping', 'API 回應格式錯誤', [
-                'endpoint' => $endpoint,
-            ] );
-            return [
-                'success' => false,
-                'data'    => null,
-                'message' => 'API 回應格式錯誤',
-            ];
-        }
-
-        // 檢查 PayNow 回應狀態碼
-        $result_code = $json['ResultCode'] ?? '';
-        if ( '00' !== $result_code && 'SUCCESS' !== ( $json['Status'] ?? '' ) ) {
-            $message = $json['ResultMessage'] ?? $json['Message'] ?? '未知錯誤';
-            YSLogger::error( 'paynow_shipping', "API 回應錯誤：{$message}", [
-                'endpoint'    => $endpoint,
-                'result_code' => $result_code,
-            ] );
-            return [
-                'success' => false,
-                'data'    => null,
-                'message' => $message,
-            ];
-        }
-
-        // 解密回應資料
-        $encrypt_data = $json['EncryptData'] ?? '';
-        $hash_data    = $json['HashData'] ?? '';
-
-        if ( empty( $encrypt_data ) || empty( $hash_data ) ) {
-            return [
-                'success' => true,
-                'data'    => $json,
-                'message' => '',
-            ];
-        }
-
-        $decrypted = $this->shipping->decrypt_response( $encrypt_data, $hash_data );
-
-        if ( null === $decrypted ) {
-            return [
-                'success' => false,
-                'data'    => null,
-                'message' => '回應資料解密失敗',
-            ];
-        }
-
-        return [
-            'success' => true,
-            'data'    => $decrypted,
-            'message' => '',
-        ];
-    }
+	private static function text( $value ): string { return is_scalar( $value ) ? sanitize_text_field( (string) $value ) : ''; }
+	private static function supplement_order_data( array $data ): array {
+		$order = ! empty( $data['order_id'] ) && class_exists( YSOrder::class ) ? YSOrder::find( (int) $data['order_id'] ) : null;
+		if ( $order ) {
+			if ( ! array_key_exists( 'product_amount', $data ) ) { $data['product_amount'] = $order->total ?? null; }
+			if ( ! array_key_exists( 'receiver_email', $data ) ) { $data['receiver_email'] = $order->billing_email ?? ''; }
+			if ( '' !== self::text( $data['receiver_store_id'] ?? '' ) && self::text( $data['receiver_store_id'] ) === (string) ( $order->cvs_store_id ?? '' ) ) {
+				if ( ! array_key_exists( 'receiver_store_name', $data ) ) { $data['receiver_store_name'] = $order->cvs_store_name ?? ''; }
+				if ( ! array_key_exists( 'receiver_store_address', $data ) && ! array_key_exists( 'receiver_address', $data ) ) { $data['receiver_store_address'] = $order->cvs_store_addr ?? ''; }
+			}
+		}
+		if ( ! array_key_exists( 'sender_email', $data ) && class_exists( YSEcommerce::class ) ) { $data['sender_email'] = YSEcommerce::get_instance()->get_setting( 'shipping_paynow_sender_email', '' ); }
+		return $data;
+	}
+	private static function without_secrets( array $data, #[\SensitiveParameter] string $api ): array {
+		$out = [];
+		foreach ( $data as $key => $value ) {
+			if ( is_string( $key ) && preg_match( '/(?:api.?code|password|passcode|hash.?key|hash.?iv|token|secret|credential|encryptdata|hashdata)/i', $key ) ) { continue; }
+			$out[ $key ] = is_array( $value ) ? self::without_secrets( $value, $api ) : ( is_string( $value ) && '' !== $api ? str_replace( $api, '[redacted]', $value ) : $value );
+		}
+		return $out;
+	}
+	private static function is_cod( array $data ): bool {
+		if ( isset( $data['collection_mode'] ) ) { return 'collect' === $data['collection_mode']; }
+		if ( isset( $data['payment_method'] ) ) { return 'ys_ec_cod' === $data['payment_method']; }
+		return ! empty( $data['is_cod'] );
+	}
+	private static function failure( string $message ): array { return [ 'success' => false, 'message' => $message ]; }
 }

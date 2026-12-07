@@ -36,8 +36,8 @@ v113_check(
 
 v113_check(
 	'PayNow admin uses YS admin shell and wide page stack',
-	false !== strpos($admin, "YSAdminApp::open( 'PayNow 物流設定', '金物流 / PayNow' )")
-		&& false !== strpos($admin, 'ysca-page-root ysca-page-root--wide ysca-stack-md')
+	str_contains($admin, "YSAdminApp::open( __( 'PayNow 物流設定', 'ys-cart-paynow' )")
+		&& str_contains($admin, "YSAdminLayoutPartial::stack_open( [ 'gap' => 'section' ] )")
 );
 
 v113_check(
@@ -50,10 +50,9 @@ v113_check(
 
 v113_check(
 	'PayNow admin saves sender fields required by YSShippingHandler',
-	false !== strpos($admin, 'shipping_paynow_sender_name')
-		&& false !== strpos($admin, 'shipping_paynow_sender_phone')
-		&& false !== strpos($admin, 'shipping_paynow_sender_zipcode')
-		&& false !== strpos($admin, 'shipping_paynow_sender_address')
+	str_contains($admin, "foreach ( [ 'name', 'phone', 'zipcode', 'address' ] as \$field )")
+		&& str_contains($admin, "'shipping_paynow_sender_' . \$field")
+		&& str_contains($admin, 'update_setting( $key,')
 );
 
 foreach ([
@@ -85,18 +84,19 @@ v113_check(
 
 v113_check(
 	'PayNow admin documents headless map and callback routes',
-	false !== strpos($admin, '/wp-json/ys-ecommerce-headless/v1/stores/paynow/map-url')
-		&& false !== strpos($admin, "rest_url( 'ys-ecommerce/v1/paynow/store-callback' )")
-		&& false !== strpos($admin, 'sdk/ys-cart-paynow-headless.js')
-		&& false !== strpos($admin, 'skills/ys-cart-paynow-headless.md')
+	str_contains($admin, "rest_url( 'ys-ecommerce-headless/v1/stores/paynow/map-url' )")
+		&& str_contains($admin, "rest_url( 'ys-ecommerce/v1/paynow/store-callback' )")
+		&& str_contains($admin, "rest_url( 'ys-ecommerce/v1/paynow/status-callback' )")
+		&& str_contains($admin, 'sdk/ys-cart-paynow-headless.js')
+		&& str_contains($admin, 'skills/ys-cart-paynow-headless.md')
 );
 
 v113_check(
 	'PayNow admin uses shared CTA/button/form primitives',
-	false !== strpos($admin, 'ysca-switch-label--trailing')
-		&& false !== strpos($admin, 'ysca-btn ysca-btn--primary')
-		&& false !== strpos($admin, 'ysca-field-row')
-		&& false !== strpos($admin, 'ysca-settings-table')
+	str_contains($admin, 'YSAdminFormPartial::render(')
+		&& str_contains($admin, 'YSAdminButtonPartial::render(')
+		&& str_contains($admin, 'YSAdminFieldPartial::open(')
+		&& str_contains($admin, 'YSAdminTablePartial::open(')
 );
 
 v113_check(

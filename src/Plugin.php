@@ -11,6 +11,8 @@ use YangSheep\Ecommerce\YSEcommerce;
 use YangSheep\YSCartPaynow\Admin\PaynowSettings;
 use YangSheep\YSCartPaynow\Services\Shipping\Adapters\YSPaynowAdapter;
 use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowShipping;
+use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowCredentials;
+use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowStatusCallback;
 use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowShipping711;
 use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowShippingFamily;
 use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowShippingHilife;
@@ -40,6 +42,8 @@ final class Plugin {
 
 	public function init(): void {
 		PaynowSettings::register();
+		YSPaynowCredentials::ensure_status_token();
+		add_filter( 'rest_pre_serve_request', [ self::class, 'serve_callback_response' ], 10, 4 );
 
 		add_filter( 'ys_ec_provider_manifests', [ $this, 'register_manifest' ], 10, 1 );
 		add_action( 'ys_ec_register_shipping_methods', [ $this, 'register_shipping_methods' ] );
@@ -110,37 +114,54 @@ final class Plugin {
 	}
 
 	public function register_legacy_store_callback_route(): void {
-		if ( ! $this->has_enabled_paynow_shipping_methods() ) {
-			return;
-		}
+		register_rest_route( 'ys-ecommerce/v1', '/paynow/store-callback', [ 'methods' => 'POST', 'callback' => [ YSPaynowStoreSelector::class, 'handle_store_callback' ], 'permission_callback' => [ self::class, 'store_callback_permission' ] ] );
+		register_rest_route( 'ys-ecommerce/v1', '/paynow/status-callback', [ 'methods' => 'POST', 'callback' => [ YSPaynowStatusCallback::class, 'handle' ], 'permission_callback' => [ self::class, 'status_callback_permission' ] ] );
+		register_rest_route( 'ys-ecommerce/v1', '/paynow/store-map', [ 'methods' => 'GET', 'callback' => [ YSPaynowStoreSelector::class, 'render_map_page' ], 'permission_callback' => [ self::class, 'map_page_permission' ] ] );
+		register_rest_route( 'ys-ecommerce/v1', '/paynow/print', [ 'methods' => 'GET', 'callback' => [ YSPaynowShippingRequester::class, 'render_print_page' ], 'permission_callback' => [ self::class, 'print_page_permission' ] ] );
+	}
 
-		register_rest_route(
-			'ys-ecommerce/v1',
-			'/paynow/store-callback',
-			[
-				'methods'             => 'POST',
-				'callback'            => [ YSPaynowStoreSelector::class, 'handle_store_callback' ],
-				'permission_callback' => [ self::class, 'store_callback_permission' ],
-			]
-		);
+	public static function is_callback_processing_enabled(): bool { return self::instance()->has_enabled_paynow_shipping_methods(); }
+	public static function map_page_permission( \WP_REST_Request $request ): bool { return true; }
+	public static function print_page_permission( \WP_REST_Request $request ) {
+		return current_user_can( 'manage_options' ) ? true : new \WP_Error( 'paynow_print_forbidden', __( '沒有列印物流單的權限。', 'ys-cart-paynow' ), [ 'status' => 403 ] );
+	}
+
+	/** Serve only provider acknowledgements as literal OK, not a JSON string. */
+	public static function serve_callback_response( $served, $response, $request, $server ) {
+		if ( ! $served && $response instanceof \WP_REST_Response && '/ys-ecommerce/v1/paynow/print' === $request->get_route() && 200 === $response->get_status() && is_string( $response->get_data() ) && str_starts_with( $response->get_headers()['Content-Type'] ?? '', 'text/html' ) ) {
+			header( 'Content-Type: text/html; charset=UTF-8' );
+			header( 'Cache-Control: no-store, private' );
+			header( 'Referrer-Policy: no-referrer' );
+			echo $response->get_data();
+			return true;
+		}
+		if ( $served || ! $response instanceof \WP_REST_Response || ! in_array( $request->get_route(), [ '/ys-ecommerce/v1/paynow/status-callback', '/ys-ecommerce/v1/paynow/store-callback' ], true ) || 200 !== $response->get_status() || 'OK' !== $response->get_data() ) { return $served; }
+		header( 'Content-Type: text/plain; charset=UTF-8' );
+		header( 'Cache-Control: no-store' );
+		echo 'OK';
+		return true;
 	}
 
 	public static function manifest_paynow_map_url( \WP_REST_Request $request ): \WP_REST_Response {
 		return self::instance()->paynow_map_url( $request );
 	}
 
-	public static function store_callback_permission( \WP_REST_Request $request ) {
-		if ( ! class_exists( YSInboundPermission::class ) ) {
-			return true;
-		}
+	public static function store_callback_permission( \WP_REST_Request $request ) { return self::callback_permission( $request, 'paynow_store_callback', [ 'application/x-www-form-urlencoded' ] ); }
+	public static function status_callback_permission( \WP_REST_Request $request ) { return self::callback_permission( $request, 'paynow_status_callback', [ 'application/json', 'application/x-www-form-urlencoded' ] ); }
 
-		$callback = YSInboundPermission::build( 'paynow_store_callback', [
-			'body_max_bytes' => 65536,
-			'rate_limit'     => [ 300, 60 ],
-			'allowed_types'  => [ 'application/x-www-form-urlencoded' ],
-			'verify_ip'      => false,
-		] );
-		return $callback( $request );
+	private static function callback_permission( \WP_REST_Request $request, string $context, array $types ) {
+		if ( ! self::is_callback_processing_enabled() ) { return true; }
+		// Older core versions count every request in build(); use only shape checks there.
+		if ( method_exists( YSInboundPermission::class, 'check_failed_verification' ) ) {
+			$guard = YSInboundPermission::build( $context, [ 'body_max_bytes' => 65536, 'rate_limit' => [ 300, 60 ], 'rate_limit_failed_verification_only' => true, 'allowed_types' => $types, 'verify_ip' => false ] );
+			return $guard( $request );
+		}
+		if ( strlen( $request->get_body() ) > 65536 ) { return new \WP_Error( 'ys_ec_body_too_large', __( '回傳資料過大。', 'ys-cart-paynow' ), [ 'status' => 413 ] ); }
+		$parsed = $request->get_content_type();
+		$type = strtolower( trim( (string) ( $parsed['value'] ?? '' ) ) );
+		if ( '' === $type ) { $type = trim( explode( ';', strtolower( (string) $request->get_header( 'content-type' ) ), 2 )[0] ); }
+		if ( ! in_array( $type, $types, true ) ) { return new \WP_Error( 'ys_ec_unsupported_media_type', __( '回傳資料格式不支援。', 'ys-cart-paynow' ), [ 'status' => 415 ] ); }
+		return true;
 	}
 
 	public function paynow_map_url( \WP_REST_Request $request ): \WP_REST_Response {

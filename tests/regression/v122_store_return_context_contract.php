@@ -30,8 +30,9 @@ $selector = $read( 'src/Shipping/Paynow/YSPaynowStoreSelector.php' );
 
 $check(
 	'version bumped for store return context fix',
-	strpos( $main, 'Version: 1.1.11' ) !== false
-		&& strpos( $main, "define( 'YS_CART_PAYNOW_VERSION', '1.1.11' )" ) !== false
+	preg_match( '/Version:\s*([0-9.]+)/', $main, $v ) === 1
+		&& version_compare( $v[1], '1.1.11', '>=' )
+		&& strpos( $main, "define( 'YS_CART_PAYNOW_VERSION', '" . $v[1] . "' )" ) !== false
 );
 
 $check(

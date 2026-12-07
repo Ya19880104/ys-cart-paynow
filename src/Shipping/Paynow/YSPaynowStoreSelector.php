@@ -4,14 +4,11 @@ namespace YangSheep\YSCartPaynow\Shipping\Paynow;
 
 defined( 'ABSPATH' ) || exit;
 
-use YangSheep\Ecommerce\Utils\YSCrypto;
 use YangSheep\Ecommerce\Utils\YSLogger;
 use YangSheep\Ecommerce\Services\Setup\YSPageResolver;
 use YangSheep\YSCartPaynow\Plugin;
 
 class YSPaynowStoreSelector {
-	private const MAP_URL      = 'https://www.paynow.com.tw/logistics/map';
-	private const MAP_URL_TEST = 'https://test.paynow.com.tw/logistics/map';
 
 	private const CVS_TYPES = [
 		'ys_ec_paynow_ship_711'    => '01',
@@ -28,150 +25,100 @@ class YSPaynowStoreSelector {
 	 */
 	public static function build_map_form_data( string $shipping_id, string $cart_scope = 'default', string $return_url = '' ) {
 		$shipping_id = sanitize_key( $shipping_id );
-		if ( '' === $shipping_id || ! isset( self::CVS_TYPES[ $shipping_id ] ) || ! self::is_method_enabled( $shipping_id ) ) {
-			return false;
-		}
-
+		if ( ! isset( self::CVS_TYPES[ $shipping_id ] ) || ! self::is_method_enabled( $shipping_id ) || ! YSPaynowCredentials::ready() ) { return false; }
+		if ( '' === YSPaynowProtocol::encrypt_map_apicode( YSPaynowCredentials::apicode() ) ) { return false; }
 		$cart_scope = self::sanitize_cart_scope( $cart_scope );
 		$return_url = self::sanitize_return_url( $return_url, $cart_scope );
+		$temp_id = wp_generate_uuid4();
+		$stored = set_transient( 'ys_ec_paynow_map_' . $temp_id, [
+			'shipping_id'  => $shipping_id,
+			'service_code' => self::CVS_TYPES[ $shipping_id ],
+			'user_id' => get_current_user_id(),
+			'cart_scope'  => $cart_scope,
+			'return_url'   => $return_url,
+		], 30 * MINUTE_IN_SECONDS );
+		if ( false === $stored ) { return false; }
+		return [ 'map_url' => add_query_arg( 'temp_id', $temp_id, rest_url( 'ys-ecommerce/v1/paynow/store-map' ) ), 'temp_id' => $temp_id ];
+	}
 
-		$service_code = self::CVS_TYPES[ $shipping_id ];
-		$temp_id      = wp_generate_uuid4();
+	/** Preserve the reference POST protocol behind the existing map_url contract. */
+	public static function get_map_request( string $temp_id ) {
+		$context = get_transient( 'ys_ec_paynow_map_' . $temp_id );
+		$shipping_id = is_array( $context ) && is_string( $context['shipping_id'] ?? null ) ? $context['shipping_id'] : '';
+		if ( ! isset( self::CVS_TYPES[ $shipping_id ] ) || ! self::is_method_enabled( $shipping_id ) || ! YSPaynowCredentials::ready() ) { return false; }
+		$encrypted = YSPaynowProtocol::encrypt_map_apicode( YSPaynowCredentials::apicode() );
+		if ( '' === $encrypted ) { return false; }
+		$action = YSPaynowCredentials::base_url() . '/Member/Order/Choselogistics';
+		return [ 'action' => $action, 'fields' => [
+			'source' => 'shipping_choose_cvs',
+			'methods' => $context['shipping_id'],
+			'Logistic_serviceID' => self::CVS_TYPES[ $shipping_id ],
+			'is_paynow_cvs' => true,
+			'user_account' => YSPaynowCredentials::user_account(),
+			'orderno' => '',
+			'apicode' => $encrypted,
+			'returnUrl' => add_query_arg( 'temp_id', $temp_id, rest_url( 'ys-ecommerce/v1/paynow/store-callback' ) ),
+			'ajax_url' => $action,
+		] ];
+	}
 
-		set_transient(
-			'ys_ec_paynow_map_' . $temp_id,
-			[
-				'shipping_id'  => $shipping_id,
-				'service_code' => $service_code,
-				'user_id'      => get_current_user_id(),
-				'cart_scope'  => $cart_scope,
-				'return_url'   => $return_url,
-				'created_at'   => current_time( 'timestamp' ),
-			],
-			30 * MINUTE_IN_SECONDS
-		);
+	public static function render_map_page( \WP_REST_Request $request ): void {
+		$form = self::get_map_request( self::scalar( $request->get_param( 'temp_id' ) ) );
+		if ( false === $form || ! Plugin::is_callback_processing_enabled() ) { wp_die( esc_html__( '選店連結已失效，請重新選擇門市。', 'ys-cart-paynow' ), '', [ 'response' => 400 ] ); }
+		header( 'Content-Type: text/html; charset=UTF-8' );
+		header( 'Cache-Control: no-store, private' );
+		header( 'Referrer-Policy: no-referrer' );
+		echo '<!doctype html><html><head><meta charset="UTF-8"><meta name="referrer" content="no-referrer"><title>' . esc_html__( '開啟 PayNow 選店地圖', 'ys-cart-paynow' ) . '</title></head><body><form id="ys-paynow-map" method="post" action="' . esc_url( $form['action'] ) . '">';
+		foreach ( $form['fields'] as $key => $value ) { echo '<input type="hidden" name="' . esc_attr( $key ) . '" value="' . esc_attr( is_bool( $value ) ? ( $value ? 'true' : 'false' ) : (string) $value ) . '">'; }
+		echo '<button type="submit">' . esc_html__( '前往選擇門市', 'ys-cart-paynow' ) . '</button></form><script>document.getElementById("ys-paynow-map").submit();</script></body></html>';
+		exit;
+	}
 
-		$callback_url = rest_url( 'ys-ecommerce/v1/paynow/store-callback' );
-		$merchant_id  = self::setting( 'shipping_paynow_merchant_id' );
-		$hash_key_raw = self::setting( 'shipping_paynow_hash_key' );
-		$hash_iv_raw  = self::setting( 'shipping_paynow_hash_iv' );
-		$testmode     = self::setting( 'shipping_paynow_testmode' );
-
-		if ( empty( $merchant_id ) || empty( $hash_key_raw ) || empty( $hash_iv_raw ) ) {
-			return false;
-		}
-
-		$hash_key = YSCrypto::decrypt_from_storage( $hash_key_raw );
-		$hash_iv  = YSCrypto::decrypt_from_storage( $hash_iv_raw );
-
-		if ( empty( $hash_key ) || empty( $hash_iv ) ) {
-			return false;
-		}
-
-		$params = [
-			'MerchantID'     => $merchant_id,
-			'ServiceCode'    => $service_code,
-			'TempId'         => $temp_id,
-			'ServerReplyURL' => $callback_url,
-		];
-
-		$raw_data     = http_build_query( $params );
-		$encrypt_data = YSCrypto::encrypt_aes_gcm( $raw_data, $hash_key, $hash_iv );
-		$hash_data    = YSCrypto::generate_hash( $raw_data, $hash_key, $hash_iv );
-		$base_url     = ( '1' === $testmode ) ? self::MAP_URL_TEST : self::MAP_URL;
-
-		$map_url = $base_url . '?' . http_build_query(
-			[
-				'MerchantID'  => $merchant_id,
-				'Version'     => '2.0',
-				'EncryptData' => $encrypt_data,
-				'HashData'    => $hash_data,
-			]
-		);
-
+	/** Parse only the reference lowercase fields, bound to our opaque map context. */
+	public static function parse_store_callback( \WP_REST_Request $request ) {
+		$params = $request->get_params();
+		$temp_id = self::scalar( $params['temp_id'] ?? '' );
+		$map_data = get_transient( 'ys_ec_paynow_map_' . $temp_id );
+		if ( ! is_array( $map_data ) ) { return new \WP_Error( 'paynow_map_context_missing', __( '選店連結已失效，請重新選擇門市。', 'ys-cart-paynow' ), [ 'status' => 400 ] ); }
+		$shipping_id = sanitize_key( (string) ( $map_data['shipping_id'] ?? '' ) );
+		if ( ! isset( self::CVS_TYPES[ $shipping_id ] ) || ! self::is_method_enabled( $shipping_id ) ) { return new \WP_Error( 'paynow_method_disabled', __( '物流方式已停用。', 'ys-cart-paynow' ), [ 'status' => 400 ] ); }
+		$store_id = self::scalar( $params['storeid'] ?? '' );
+		$store_name = self::scalar( $params['storename'] ?? '' );
+		if ( '' === $store_id || '' === $store_name ) { return new \WP_Error( 'paynow_store_missing', __( '選店回傳缺少門市資料。', 'ys-cart-paynow' ), [ 'status' => 400 ] ); }
 		return [
-			'map_url' => $map_url,
-			'temp_id' => $temp_id,
+			'provider' => 'paynow', 'store_id' => $store_id, 'store_name' => $store_name,
+			'store_address' => self::scalar( $params['storeaddress'] ?? '' ),
+			'store_phone' => self::scalar( $params['storetel'] ?? '' ),
+			'service_code' => self::CVS_TYPES[ $shipping_id ], 'shipping_id' => $shipping_id,
+			'cart_scope' => self::sanitize_cart_scope( (string) ( $map_data['cart_scope'] ?? 'default' ) ),
+			'return_url' => self::sanitize_return_url( (string) ( $map_data['return_url'] ?? '' ), (string) ( $map_data['cart_scope'] ?? 'default' ) ),
+			'selected_at' => current_time( 'mysql' ),
 		];
 	}
 
-	/**
-	 * REST-only handler; request must be a WP_REST_Request.
-	 */
-	public static function handle_store_callback( \WP_REST_Request $request ): void {
-		$params = $request->get_params();
-		$encrypt_data = sanitize_text_field( wp_unslash( $params['EncryptData'] ?? '' ) );
-		$hash_data    = sanitize_text_field( wp_unslash( $params['HashData'] ?? '' ) );
-
-		if ( empty( $encrypt_data ) || empty( $hash_data ) ) {
-			YSLogger::error( 'paynow_store', '選店回呼缺少加密資料。' );
-			wp_die( '參數錯誤', 'PayNow Store Callback', [ 'response' => 400 ] );
-		}
-
-		$hash_key = YSCrypto::decrypt_from_storage( self::setting( 'shipping_paynow_hash_key' ) );
-		$hash_iv  = YSCrypto::decrypt_from_storage( self::setting( 'shipping_paynow_hash_iv' ) );
-		if ( empty( $hash_key ) || empty( $hash_iv ) ) {
-			YSLogger::error( 'paynow_store', 'PayNow 選店回呼缺少 Hash Key 或 Hash IV。' );
-			wp_die( '設定錯誤', 'PayNow Store Callback', [ 'response' => 500 ] );
-		}
-
-		$raw_data = YSCrypto::decrypt_aes_gcm( $encrypt_data, $hash_key, $hash_iv );
-
-		if ( empty( $raw_data ) ) {
-			YSLogger::error( 'paynow_store', 'PayNow 選店回呼解密失敗。' );
-			wp_die( '解密失敗', 'PayNow Store Callback', [ 'response' => 400 ] );
-		}
-
-		$expected_hash = YSCrypto::generate_hash( $raw_data, $hash_key, $hash_iv );
-		if ( ! hash_equals( $expected_hash, $hash_data ) ) {
-			YSLogger::error( 'paynow_store', 'PayNow 選店回呼 Hash 驗證失敗。' );
-			wp_die( 'Hash 驗證失敗', 'PayNow Store Callback', [ 'response' => 400 ] );
-		}
-
-		parse_str( $raw_data, $store_data );
-		$temp_id  = sanitize_text_field( $store_data['TempId'] ?? '' );
-		$map_data = get_transient( 'ys_ec_paynow_map_' . $temp_id );
-		if ( ! is_array( $map_data ) ) {
-			YSLogger::error( 'paynow_store', 'PayNow 選店回呼 TempId 不存在。' );
-			wp_die( 'TempId 不存在', 'PayNow Store Callback', [ 'response' => 400 ] );
-		}
-
-		$shipping_id = sanitize_key( (string) ( $map_data['shipping_id'] ?? '' ) );
-		if ( '' === $shipping_id || ! self::is_method_enabled( $shipping_id ) ) {
-			YSLogger::warning( 'paynow_store', 'PayNow 選店回呼對應物流方式已停用。', [ 'shipping_id' => $shipping_id ] );
-			wp_die( '物流方式已停用', 'PayNow Store Callback', [ 'response' => 403 ] );
-		}
-
-		$store_info = [
-			'provider'      => 'paynow',
-			'store_id'      => sanitize_text_field( $store_data['StoreID'] ?? '' ),
-			'store_name'    => sanitize_text_field( $store_data['StoreName'] ?? '' ),
-			'store_address' => sanitize_text_field( $store_data['StoreAddr'] ?? '' ),
-			'store_phone'   => sanitize_text_field( $store_data['StorePhone'] ?? '' ),
-			'service_code'  => sanitize_text_field( (string) ( $map_data['service_code'] ?? '' ) ),
-			'shipping_id'   => $shipping_id,
-			'cart_scope'    => self::sanitize_cart_scope( (string) ( $map_data['cart_scope'] ?? 'default' ) ),
-			'return_url'    => self::sanitize_return_url(
-				(string) ( $map_data['return_url'] ?? '' ),
-				(string) ( $map_data['cart_scope'] ?? 'default' )
-			),
-			'selected_at'   => current_time( 'mysql' ),
-		];
-
-		set_transient( 'ys_ec_paynow_store_' . $temp_id, $store_info, 30 * MINUTE_IN_SECONDS );
+	public static function handle_store_callback( \WP_REST_Request $request ) {
+		if ( ! Plugin::is_callback_processing_enabled() ) { YSLogger::info( 'paynow_store', 'PayNow store callback ignored because shipping is disabled.' ); return new \WP_REST_Response( 'OK', 200 ); }
+		$store_info = self::parse_store_callback( $request );
+		if ( $store_info instanceof \WP_Error ) { YSLogger::warning( 'paynow_store', 'PayNow store callback rejected.', [ 'reason' => $store_info->get_error_code() ] ); return $store_info; }
+		$temp_id = self::scalar( $request->get_param( 'temp_id' ) );
+		if ( false === set_transient( 'ys_ec_paynow_store_' . $temp_id, $store_info, 30 * MINUTE_IN_SECONDS ) ) { return new \WP_Error( 'paynow_store_save_failed', __( '門市資料暫時無法儲存，請重新選擇。', 'ys-cart-paynow' ), [ 'status' => 503 ] ); }
 		delete_transient( 'ys_ec_paynow_map_' . $temp_id );
-
-		YSLogger::info( 'paynow_store', 'PayNow 選店完成。', $store_info );
+		YSLogger::info( 'paynow_store', 'PayNow store selection received.' );
 		self::render_callback_page( $store_info );
 	}
 
+	private static function scalar( $value ): string { return is_scalar( $value ) ? sanitize_text_field( wp_unslash( (string) $value ) ) : ''; }
+
 	private static function render_callback_page( array $store_info ): void {
-		$json_data = wp_json_encode( $store_info, JSON_UNESCAPED_UNICODE );
-		$checkout_url = esc_url( $store_info['return_url'] ?? self::checkout_url() );
+		header( 'Content-Type: text/html; charset=UTF-8' );
+		header( 'Cache-Control: no-store, private' );
+		header( 'Referrer-Policy: no-referrer' );
+		$json_data = wp_json_encode( $store_info, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT );
+		$checkout_url = esc_url_raw( $store_info['return_url'] ?? self::checkout_url() );
 		?>
 		<!DOCTYPE html>
 		<html>
-		<head><meta charset="UTF-8"><title>PayNow 門市已選擇</title></head>
+		<head><meta charset="UTF-8"><title><?php echo esc_html__( 'PayNow 門市已選擇', 'ys-cart-paynow' ); ?></title></head>
 		<body>
 		<script>
 		(function() {
@@ -193,7 +140,7 @@ class YSPaynowStoreSelector {
 				window.close();
 				return;
 			}
-			window.location.replace(<?php echo wp_json_encode( $checkout_url ); ?>);
+			window.location.replace(<?php echo wp_json_encode( $checkout_url, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT ); ?>);
 		})();
 		</script>
 		</body>
@@ -239,15 +186,7 @@ class YSPaynowStoreSelector {
 	}
 
 	private static function setting( string $key ): string {
-		global $wpdb;
-		$table = $wpdb->prefix . YS_ECOMMERCE_TABLE_PREFIX . 'settings';
-
-		return (string) $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT setting_value FROM {$table} WHERE setting_key = %s",
-				$key
-			)
-		);
+		return (string) \YangSheep\Ecommerce\YSEcommerce::get_instance()->get_setting( $key, '' );
 	}
 
 	private static function is_method_enabled( string $shipping_id ): bool {

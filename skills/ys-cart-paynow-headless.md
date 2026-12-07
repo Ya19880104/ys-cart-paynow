@@ -1,4 +1,4 @@
-# YS CART PayNow Headless Skill
+# YS CART PayNow Headless Integration Guide
 
 Use this when integrating PayNow logistics with a headless YS CART storefront.
 
@@ -8,6 +8,7 @@ Use this when integrating PayNow logistics with a headless YS CART storefront.
   PayNow map requests.
 - Treat `/paynow/store-callback` as a provider callback route, not a browser UI
   API.
-- Do not expose PayNow merchant credentials or hash values in browser code.
+- Keep the PayNow API password and private status-callback token on the server.
+- Open the returned map_url unchanged; its local form bridge submits PayNow map fields by POST.
 - Keep PayNow runtime source outside YS CART core.
 - Verify the plugin is installed and active through YS Hub Installer before debugging shipping registration.

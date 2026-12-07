@@ -2,13 +2,13 @@
 
 External PayNow logistics provider for YS CART.
 
-**v1.1.12 | Bundled YS Plugin Hub Client 2.0.7**
+**v1.1.13 | Bundled YS Plugin Hub Client 2.0.7**
 
 ## Requirements
 
 - WordPress 6.0+
 - PHP 8.2+
-- YS CART 2.48.4+
+- YS CART 3.0.2.1+
 
 ## Provider contract
 
@@ -20,6 +20,7 @@ External PayNow logistics provider for YS CART.
 - Admin page slug: `ys-provider-paynow`
 - Store map route: `/wp-json/ys-ecommerce-headless/v1/stores/paynow/map-url`
 - Store callback route: `/wp-json/ys-ecommerce/v1/paynow/store-callback`
+- Shipping status callback route: `/wp-json/ys-ecommerce/v1/paynow/status-callback` (copy the complete URL from settings)
 
 ## Headless use
 
@@ -47,5 +48,9 @@ Production defaults to `https://yangsheep.com.tw`; staging may override the Hub 
 
 - `docs/headless.md`: headless store-map integration notes
 - `sdk/ys-cart-paynow-headless.js`: lightweight storefront helper
-- `skills/ys-cart-paynow-headless.md`: Codex/agent implementation guidance
+- `skills/ys-cart-paynow-headless.md`: storefront integration guidance
 - `vendor/yangsheep/ys-plugin-hub-client`: YS Hub install/update runtime
+
+## PayNow configuration
+
+Enter the PayNow member account and API password in the provider settings. Old merchant/hash settings are not used. Copy the two merchant callback URLs from settings; the shipping-status URL contains a private site token and must not be put in logs or public code. The store-map URL returned by the headless API opens a local page that posts the reference form to PayNow.

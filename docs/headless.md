@@ -28,7 +28,7 @@ Expected payload:
 }
 ```
 
-The returned URL should be opened by the customer. PayNow posts selected store data back to:
+The returned map_url opens a short-lived local form bridge. Open it unchanged; the bridge posts the PayNow reference fields to the selected production/test environment. Do not turn it into a GET request to the PayNow map. PayNow posts selected store data back to:
 
 ```text
 /wp-json/ys-ecommerce/v1/paynow/store-callback
@@ -39,5 +39,6 @@ The returned URL should be opened by the customer. PayNow posts selected store d
 - Validate shipping method IDs against the YS CART checkout response.
 - Use `shipping_id` as the public payload key. PayNow's route reads that key
   directly before checking provider and method state.
-- Do not expose PayNow hash key or hash IV to browser code.
+- Keep the PayNow API password and shipping-status callback token on the server.
+- The map form contains only the reference protocol encrypted API code, never the plaintext password.
 - Treat callback payloads as untrusted until provider validation succeeds.

@@ -1,0 +1,47 @@
+{
+    "orders": [
+        {
+            "input": {
+                "text": "合成 測試",
+                "amount": "123.40",
+                "n": 2
+            },
+            "ciphertext": "4EdcKfmVtDuwNFaXaIAh9vsn+serTNuWhVIkI5xlPvmxqmlcQvTc81ApRyfJHqZx6r3Uklgbtd8X/pba6zuPOg=="
+        },
+        {
+            "input": {
+                "a": "123456"
+            },
+            "ciphertext": "jziS0AqUwd7NujuVG/qQKQ=="
+        },
+        {
+            "input": {
+                "x": "xxxxxxxxx"
+            },
+            "ciphertext": "UOi0oDYQOFt8ALNbNqFZfX4TA8EWfKSX"
+        },
+        {
+            "input": {
+                "zero": 0,
+                "float": 123.4,
+                "boolean": true
+            },
+            "ciphertext": "SLX484myi4BLq0xcCXL7vLBGeIBHgVM7DEbqjfk+VR0bX+ZQZBcD2g=="
+        }
+    ],
+    "map": {
+        "input": "synthetic-api-12",
+        "ciphertext": "ijO/61KcGrRJ3FkBO4S2FA=="
+    },
+    "request_ciphertext": "cHT6bDGmNZ2auJYYOJCu7KkQLU0mq8B0ikGXfx0R9D1+iPDJyxKcu4W6oa5kqM1Dni8z1WgYoF+snPJ5WfoPmU24OiIAeFZdyQEfvx76re0XNiQD1PWIMXmwtFD7ZvIciZFEG6mOAloiqVb+v357uvOVu7m3rtcY4kXhZeKwQs5Ys+PQG7bs4/gOnutkNkp/Iz/UpvMPimYIfJT1lgi7yD3YGDg/PjV5TeZP1kbPnihqQ2BoTJz0bLn/IuBBVS0LgYev92JGWgGhQvmyUd8Sh2tplQORJJRHhehMMVtWCh6m8CPzcsVJIJdq7Oa5Ou6QrU1sG0vHOMGsAh0J33TQAAcSc8F5uZ6urR1n02pwOXLGjX2NAz5DEey14dqZ84XeHTpO8f8HFAJ/DeIRjjBr6Rp+0HJkwrBi/eL0Ajf+W/LIecuPlA/DCsZIkq47j+wrGBP+z39lkNORfSk+69tWclX+DHbO5UDFb3MSUf1nNW0hrezuU0rIj4XO4lPSLXX33Dis5APJWCYNC/HI3GeUbngXcn6H/ZsAWLPj0Bu27OMmfMTSr1Qv5BVse4OqmwG/f0s3Vc3Lx5YfmGiPv9SEQEfN4ARz3io7GBP+z39lkNNevGLG2v2JbKiaJdIELTwHOmCebDyojQNncYfJgu5Tmu70LT1y+LrmqcWO1xW5lNyPuT4GH+qkdPWpu7CYbIhwfAm9zKor1RgxoBJoiqkKbnRWYIlYxjmcHn+DJDZsAyk1Yc154+MeoZfFUdGteyf+F7CDb6mbPF+mFbvd7m6Gy37Q0CKy6capuSknbQbks1X+AGLVnzi9DgToYwwb/nJLUvL2CTA/UYGTHmIcAuakHmKYGOFotgWMNKv5a76VDx4g38wh8ll7oTTSoP0b0mlrfAm9zKor1RhtQ9DfWVZzUJRK1Vg5m1+SHn+DJDZsAymdccv0+JnuxP/StTK0zRkETzBLisRjNfzc6XX/UNr43A==",
+    "pass_new": "95B0D16F724544D067259B50041781E348D33ABE",
+    "pass_cancel": "AA535B47C383198EFB8205A419F228AA1C0927CB",
+    "core_grant": {
+        "core_head": "b571dfb39556dc887467493cc4fa98beecefed15",
+        "source_sha256": "8016c8042171a49e7c4b23414fc2d1a97476d2aa60be3c657b36f85f69d32cb0",
+        "order_id": 42,
+        "method": "ys_ec_paynow_ship_711",
+        "attempt": 2,
+        "merchant_trade_no": "YSL15EFD8B408B99B87D"
+    }
+}

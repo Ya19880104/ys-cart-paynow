@@ -55,7 +55,6 @@ foreach (
 	[
 		'register_shipping_methods'             => 'return;',
 		'register_storefront_routes'            => 'return;',
-		'register_legacy_store_callback_route'  => 'return;',
 		'register_shipping_requester'           => 'return $requester;',
 		'add_tcat_temperature_code'             => 'return $order_data;',
 		'register_carrier_adapter'              => 'return $adapter;',
@@ -67,6 +66,14 @@ foreach (
 		preg_match( '/public function ' . preg_quote( $method, '/' ) . '\(.*?if \( ! \$this->has_enabled_paynow_shipping_methods\(\) \) \{.*?' . preg_quote( $return, '/' ) . '/s', $runtime ) === 1
 	);
 }
+
+v118_check(
+	'Provider callbacks remain registered while methods are disabled',
+	preg_match( '/public function register_legacy_store_callback_route\\(\\): void \\{(.*?)public static function is_callback_processing_enabled/s', $runtime, $callbacks ) === 1
+		&& ! str_contains( $callbacks[1], 'has_enabled_paynow_shipping_methods' )
+		&& str_contains( $callbacks[1], '/paynow/store-callback' )
+		&& str_contains( $callbacks[1], '/paynow/status-callback' )
+);
 
 v118_check(
 	'PayNow map URL endpoint itself stays fail-closed when all methods are off',

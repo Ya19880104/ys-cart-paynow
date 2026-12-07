@@ -27,6 +27,8 @@ class YSPaynowShippingRequester {
 		$amount = $order_data['product_amount'] ?? null;
 		$service = $this->shipping->get_service_code();
 		if ( '' === $account || '' === $api || '' === $order_no || ! is_scalar( $amount ) || ! is_numeric( $amount ) || (float) $amount < 0 || ! isset( self::PRINT_PATHS[ $service ] ) ) { return self::failure( __( '物流建單資料或商店設定不完整。', 'ys-cart-paynow' ) ); }
+		// 核心傳整數金額；PayNow 文件與參考實作的 TotalAmount 都是字串，建單 JSON、PassCode、標籤紀錄一律用同一個字串。
+		$amount = (string) $amount;
 		$description = preg_replace( '/[^A-Za-z0-9 \p{Han}]+/u', '', self::text( $order_data['product_name'] ?? '' ) );
 		if ( null === $description || ! function_exists( 'mb_substr' ) ) { return self::failure( __( '物流商品描述無法編碼。', 'ys-cart-paynow' ) ); }
 		$params = [
@@ -54,11 +56,9 @@ class YSPaynowShippingRequester {
 		}
 		if ( in_array( $service, [ '06', '36' ], true ) ) {
 			$temperature = $order_data['delivery_type'] ?? $order_data['temperature_code'] ?? ( method_exists( $this->shipping, 'get_temperature_code' ) ? $this->shipping->get_temperature_code() : '0001' );
-			foreach ( [ 'weight', 'goods_weight' ] as $weight_key ) {
-				if ( array_key_exists( $weight_key, $order_data ) && ( ! is_scalar( $order_data[ $weight_key ] ) || ! is_numeric( $order_data[ $weight_key ] ) || ! is_finite( (float) $order_data[ $weight_key ] ) || (float) $order_data[ $weight_key ] <= 0 ) ) { return self::failure( __( '包裹重量無法確認，未送出物流建單。', 'ys-cart-paynow' ) ); }
-			}
 			$params['DeliveryType'] = self::text( $temperature );
-			$params['Weight'] = self::text( $order_data['weight'] ?? $order_data['goods_weight'] ?? '5' );
+			// 照參考實作：黑貓 Weight 固定用 PayNow 設定頁的預設包裹重量（預設 5 公斤），不用商品重量。
+			$params['Weight'] = self::text( method_exists( $this->shipping, 'get_parcel_weight' ) ? $this->shipping->get_parcel_weight() : '5' );
 			foreach ( [ 'Length' => [ 'length', '5' ], 'Width' => [ 'width', '5' ], 'Height' => [ 'height', '4' ], 'Deadline' => [ 'deadline', '3' ] ] as $key => $spec ) { $params[ $key ] = self::text( $order_data[ $spec[0] ] ?? $spec[1] ); }
 		}
 		$params = apply_filters( 'ys_ec_paynow_shipping_create_params', $params, $order_data );
@@ -86,7 +86,9 @@ class YSPaynowShippingRequester {
 		$text = $home ? ( $data['Detail_Status_Description'] ?? $data['Delivery_Status'] ?? '' ) : ( $data['Delivery_Status'] ?? $data['Detail_Status_Description'] ?? '' );
 		if ( '' === self::text( $text ) && ! array_key_exists( 'LogisticNumber', $data ) ) { return self::failure( __( '物流查詢回覆缺少狀態。', 'ys-cart-paynow' ) ); }
 		if ( isset( $data['LogisticNumber'] ) && self::text( $data['LogisticNumber'] ) !== $label_id ) { return self::failure( __( '物流查詢回覆的單號不符。', 'ys-cart-paynow' ) ); }
-		return [ 'success' => true, 'status' => self::text( $data['PayNowLogisticCode'] ?? '' ), 'status_text' => self::text( $text ), 'tracking_no' => self::text( $data['paymentno'] ?? $label_id ), 'raw' => self::without_secrets( $data, $this->shipping->get_apicode() ) ];
+		$code = self::text( $data['PayNowLogisticCode'] ?? '' );
+		// 核心手動查詢只讀 data.ShipStatus；放物流代碼，不放回覆本身 S/F 的 Status。
+		return [ 'success' => true, 'status' => $code, 'status_text' => self::text( $text ), 'tracking_no' => self::text( $data['paymentno'] ?? $label_id ), 'data' => [ 'ShipStatus' => $code, 'ShipStatusMsg' => self::text( $text ) ], 'raw' => self::without_secrets( $data, $this->shipping->get_apicode() ) ];
 	}
 
 	/** 新核心傳完整標籤 context；舊介面傳物流號時仍回 bool。 */

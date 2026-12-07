@@ -146,8 +146,10 @@ final class Plugin {
 		return self::instance()->paynow_map_url( $request );
 	}
 
-	public static function store_callback_permission( \WP_REST_Request $request ) { return self::callback_permission( $request, 'paynow_store_callback', [ 'application/x-www-form-urlencoded' ] ); }
-	public static function status_callback_permission( \WP_REST_Request $request ) { return self::callback_permission( $request, 'paynow_status_callback', [ 'application/json', 'application/x-www-form-urlencoded' ] ); }
+	/** 選店回傳照參考實作只讀表單欄位（PHP 會填 $_POST 的兩種型別）。 */
+	public static function store_callback_permission( \WP_REST_Request $request ) { return self::callback_permission( $request, 'paynow_store_callback', [ 'application/x-www-form-urlencoded', 'multipart/form-data' ] ); }
+	/** 貨態回傳照參考實作不限 Content-Type（空清單＝核心不檢查型別，大小照查）；內容由 handler 依序解析。 */
+	public static function status_callback_permission( \WP_REST_Request $request ) { return self::callback_permission( $request, 'paynow_status_callback', [] ); }
 
 	private static function callback_permission( \WP_REST_Request $request, string $context, array $types ) {
 		if ( ! self::is_callback_processing_enabled() ) { return true; }
@@ -157,6 +159,7 @@ final class Plugin {
 			return $guard( $request );
 		}
 		if ( strlen( $request->get_body() ) > 65536 ) { return new \WP_Error( 'ys_ec_body_too_large', __( '回傳資料過大。', 'ys-cart-paynow' ), [ 'status' => 413 ] ); }
+		if ( [] === $types ) { return true; }
 		$parsed = $request->get_content_type();
 		$type = strtolower( trim( (string) ( $parsed['value'] ?? '' ) ) );
 		if ( '' === $type ) { $type = trim( explode( ';', strtolower( (string) $request->get_header( 'content-type' ) ), 2 )[0] ); }

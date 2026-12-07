@@ -189,6 +189,10 @@ final class YSPaynowStatusCallback {
 		if ( empty( $input ) ) {
 			$input = $request->get_json_params();
 		}
+		if ( empty( $input ) ) {
+			// 參考實作：表單參數為空時（text/plain、未帶型別），原始內容先試 JSON，再試表單字串。
+			$input = self::raw_body_fields( (string) $request->get_body() );
+		}
 		if ( ! is_array( $input ) ) {
 			return null;
 		}
@@ -204,6 +208,20 @@ final class YSPaynowStatusCallback {
 			$fields[ $key ] = sanitize_text_field( (string) $value );
 		}
 		return $fields;
+	}
+
+	/** @return array<mixed>|null */
+	private static function raw_body_fields( string $body ): ?array {
+		if ( '' === $body ) {
+			return null;
+		}
+		$json = json_decode( $body, true, 16 );
+		if ( JSON_ERROR_NONE === json_last_error() && is_array( $json ) ) {
+			return $json;
+		}
+		$parsed = [];
+		parse_str( $body, $parsed );
+		return [] === $parsed ? null : $parsed;
 	}
 
 	private static function schema_ready( $tx, string $orders, string $labels, string $logs ): bool {

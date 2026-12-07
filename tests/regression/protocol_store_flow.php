@@ -29,7 +29,9 @@ if(class_exists(C::class)){
  E::$settings=['shipping_paynow_merchant_id'=>'legacy-account','shipping_paynow_hash_key'=>'enc:12345678','shipping_paynow_hash_iv'=>'enc:12345678'];check('old credentials are not accepted',!C::ready());
  $t=C::ensure_status_token();check('token generated before callbacks',strlen($t)>=32);check('token stable across calls',$t===C::ensure_status_token());
  E::$settings=['shipping_paynow_user_account'=>'offline-account','shipping_paynow_apicode'=>'enc:12345678','shipping_paynow_testmode'=>'1','shipping_ys_ec_paynow_ship_711_enabled'=>'1','shipping_ys_ec_paynow_ship_family_enabled'=>'1','paynow_enabled'=>'1'];
- check('new two credentials ready',C::ready()); P::store_callback_permission(new WP_REST_Request()); check('old core does not count valid callbacks before verification',\YangSheep\Ecommerce\Security\YSInboundPermission::$calls===0); $badType=new WP_REST_Request();$badType->ctype='application/octet-stream';check('shape guard still rejects invalid content type',P::store_callback_permission($badType) instanceof WP_Error);check('test environment domain',C::base_url()==='https://testlogistic.paynow.com.tw');
+ check('new two credentials ready',C::ready()); P::store_callback_permission(new WP_REST_Request()); check('old core does not count valid callbacks before verification',\YangSheep\Ecommerce\Security\YSInboundPermission::$calls===0); $badType=new WP_REST_Request();$badType->ctype='application/octet-stream';check('shape guard still rejects invalid content type',P::store_callback_permission($badType) instanceof WP_Error);
+ foreach(['text/plain','','multipart/form-data','application/json','application/x-www-form-urlencoded'] as $ct){$st=new WP_REST_Request();$st->ctype=$ct;check('status callback accepts '.(''===$ct?'missing content type':$ct).' like reference',true===P::status_callback_permission($st));}
+ $sm=new WP_REST_Request();$sm->ctype='multipart/form-data';check('store callback accepts multipart form posts',true===P::store_callback_permission($sm));$sm->ctype='';check('store callback still requires a form content type',P::store_callback_permission($sm) instanceof WP_Error);check('test environment domain',C::base_url()==='https://testlogistic.paynow.com.tw');
  if(method_exists(S::class,'get_map_request')){
   $map=S::build_map_form_data('ys_ec_paynow_ship_711','group_a','https://offline.invalid/one-page/');
   check('map URL is local POST bridge',is_array($map)&&str_contains($map['map_url'],'/paynow/store-map'));
@@ -50,6 +52,10 @@ if(class_exists(C::class)){
   $args=[PHP_BINARY,'-n','-d','sys_temp_dir=G:/tmp','-d','extension_dir='.dirname(PHP_BINARY).'/ext','-d','extension=openssl','-d','extension=mbstring',__FILE__];
   foreach(['--ack','--map','--callback'] as $mode){$pipes=[];$p=proc_open(array_merge($args,[$mode]),[1=>['pipe','w'],2=>['pipe','w']],$pipes);$body=stream_get_contents($pipes[1]);$err=stream_get_contents($pipes[2]);fclose($pipes[1]);fclose($pipes[2]);$rc=proc_close($p);check($mode.' real response output',$rc===0&&$err===''&&($mode==='--ack'?$body==='ACK-OK':($mode==='--callback'?str_contains($body,'Content-Type: text/html')&&str_contains($body,'flow=1\\u0026keep=2\\u0026cart_scope=group_a')&&!str_contains($body,'#038'):str_contains($body,'method="post"')&&str_contains($body,'name="is_paynow_cvs" value="true"')&&str_contains($body,'/Member/Order/Choselogistics'))));}
  }else{check('map supports exact POST payload',false);check('callback lowercase parser exists',false);}
+ $tcat=new \YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowShippingTcat();
+ E::$settings=[];check('TCAT parcel weight defaults to reference 5 kg',method_exists($tcat,'get_parcel_weight')&&$tcat->get_parcel_weight()==='5');
+ E::$settings=['shipping_paynow_tcat_weight'=>'12.5'];check('TCAT parcel weight reads the PayNow setting',method_exists($tcat,'get_parcel_weight')&&$tcat->get_parcel_weight()==='12.5');
+ E::$settings=['shipping_paynow_tcat_weight'=>''];check('blank TCAT parcel weight uses reference default',method_exists($tcat,'get_parcel_weight')&&$tcat->get_parcel_weight()==='5');
 }
 echo "protocol store flow PASS=$pass FAIL=$fail\n";exit($fail?1:0);
 }

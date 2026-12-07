@@ -15,6 +15,11 @@ namespace {
         public function get_json_params() { return $this->fields; }
         public function get_body() { return $this->body; }
     }
+    /** WordPress fills neither body nor JSON params for text/plain or untyped posts; only the raw body is available. */
+    class RawBodyRequest extends WP_REST_Request {
+        public function get_body_params() { return []; }
+        public function get_json_params() { return null; }
+    }
     class WP_REST_Response {
         public function __construct(public mixed $data, public int $status = 200, public array $headers = []) {}
         public function get_status() { return $this->status; }
@@ -113,6 +118,12 @@ namespace {
         seed(); Tx::$seed['label']['is_cancelled']='1'; $r=Callback::handle(request()); check($r->status===403 && count(Tx::$last->writes)===0,'cancelled label cannot receive state');
         seed(); Tx::$seed['order']['shipping_status']='delivered'; $r=Callback::handle(request()); check($r->status===200 && Tx::$last->order['shipping_status']==='delivered' && count(Tx::$last->logs)===1,'out of order callback logged without regression');
         seed(); $r=Callback::handle(request('5201')); check($r->status===200 && Tx::$last->order['shipping_status']==='preparing' && count(Tx::$last->logs)===1,'unknown code recorded without invented transition');
+        $raw_fields=['orderno'=>'ORDER41','LogisticNumber'=>'L001','PayNowLogisticCode'=>'5202','Detail_Status_Description'=>'安全文字','paymentno'=>'P001','StoreDate'=>'20261207','StoreTime'=>'120000'];
+        seed(); $r=Callback::handle(new RawBodyRequest([],'synthetic-token',http_build_query($raw_fields))); check($r->status===200 && Tx::$last->committed && Tx::$last->order['shipping_status']==='in_transit','text/plain or untyped form body parsed like reference');
+        seed(); $r=Callback::handle(new RawBodyRequest([],'synthetic-token',json_encode($raw_fields,JSON_UNESCAPED_UNICODE))); check($r->status===200 && Tx::$last->committed && Tx::$last->order['shipping_status']==='in_transit','text/plain or untyped JSON body parsed before form decoding like reference');
+        seed(); $old=Tx::$last; $r=Callback::handle(new RawBodyRequest([],'synthetic-token','"not-an-object"')); check($r->status===400 && Tx::$last===$old,'non-object raw body falls back to form decoding and still needs fields');
+        seed(); $old=Tx::$last; $r=Callback::handle(new RawBodyRequest([],'synthetic-token','')); check($r->status===400 && Tx::$last===$old,'empty raw body rejected without DB');
+        seed(); $old=Tx::$last; $r=Callback::handle(new RawBodyRequest([],'wrong',http_build_query($raw_fields))); check($r->status===403 && Tx::$last===$old,'raw body still needs the token');
         $all=json_encode(\YangSheep\Ecommerce\Utils\YSLogger::$entries); check(!str_contains($all,'synthetic-token') && !str_contains($all,'wrong'),'logs contain neither token nor callback URL');
     }
     echo "RESULT {$pass} PASS / {$fail} FAIL\n"; exit($fail?1:0);

@@ -21,6 +21,7 @@ defined( 'ABSPATH' ) || exit;
 
 final class PaynowSettings {
 	private const NONCE_ACTION = 'ys_cart_paynow_save_settings';
+	private const FORM_ID = 'ys-cart-paynow-settings-form';
 	private const HANDBOOK_URL = 'https://doc-yscart.wppro.cloud/ys-cart-paynow/';
 	private const METHODS = [
 		'ys_ec_paynow_ship_711', 'ys_ec_paynow_ship_family', 'ys_ec_paynow_ship_hilife', 'ys_ec_paynow_ship_tcat',
@@ -43,7 +44,8 @@ final class PaynowSettings {
 			$ec->update_setting( $key, sanitize_text_field( wp_unslash( $_POST[ $key ] ?? '' ) ) );
 		}
 		self::save_apicode( trim( (string) wp_unslash( $_POST['shipping_paynow_apicode'] ?? '' ) ) );
-		wp_safe_redirect( admin_url( 'admin.php?page=ys-provider-paynow&updated=1' ) );
+		$weight_kept = isset( $_POST['shipping_paynow_tcat_weight'] ) && ! self::save_tcat_weight( sanitize_text_field( wp_unslash( $_POST['shipping_paynow_tcat_weight'] ) ) );
+		wp_safe_redirect( admin_url( 'admin.php?page=ys-provider-paynow&updated=1' . ( $weight_kept ? '&tcat_weight_kept=1' : '' ) ) );
 		exit;
 	}
 
@@ -51,6 +53,16 @@ final class PaynowSettings {
 		if ( '' !== $apicode ) {
 			YSEcommerce::get_instance()->update_setting( 'shipping_paynow_apicode', YSCrypto::encrypt_for_storage( $apicode ) );
 		}
+	}
+
+	/** 留空＝用預設 5 公斤；PayNow 規定最多 5 個字元、不超過 20 公斤，不符就保留原值並回 false。 */
+	private static function save_tcat_weight( string $weight ): bool {
+		$weight = trim( $weight );
+		if ( '' !== $weight && ( 1 !== preg_match( '/^\d{1,2}(?:\.\d{1,2})?$/D', $weight ) || (float) $weight <= 0 || (float) $weight > 20 ) ) {
+			return false;
+		}
+		YSEcommerce::get_instance()->update_setting( 'shipping_paynow_tcat_weight', $weight );
+		return true;
 	}
 
 	public static function render_page(): void {
@@ -70,10 +82,14 @@ final class PaynowSettings {
 		$status_callback = '' !== $token ? add_query_arg( 'token', $token, rest_url( 'ys-ecommerce/v1/paynow/status-callback' ) ) : '';
 		$map_url = rest_url( 'ys-ecommerce-headless/v1/stores/paynow/map-url' );
 
-		YSAdminApp::open( __( 'PayNow 物流設定', 'ys-cart-paynow' ), __( '金物流 / PayNow', 'ys-cart-paynow' ) );
+		// 存檔鈕照核心慣例放頁首右上，用 form= 綁內容區的表單；不另加底部儲存列。
+		YSAdminApp::open( __( 'PayNow 物流設定', 'ys-cart-paynow' ), __( '金物流 / PayNow', 'ys-cart-paynow' ), [ [ 'label' => __( '前往物流設定', 'ys-cart-paynow' ), 'href' => admin_url( 'admin.php?page=ys-ec-shipping' ), 'variant' => 'secondary' ] ], '', [ 'save' => [ 'form' => self::FORM_ID, 'label' => __( '儲存 PayNow 設定', 'ys-cart-paynow' ) ] ] );
 		YSAdminLayoutPartial::stack_open( [ 'gap' => 'section' ] );
 		if ( isset( $_GET['updated'] ) ) {
 			YSAdminNoticePartial::render( [ 'text' => __( '設定已儲存。', 'ys-cart-paynow' ), 'tone' => 'success', 'dashicon' => 'yes-alt', 'attrs' => [ 'role' => 'status' ] ] );
+		}
+		if ( isset( $_GET['tcat_weight_kept'] ) ) {
+			YSAdminNoticePartial::render( [ 'text' => __( '黑貓預設包裹重量需在 20 公斤以內、最多 5 個字元，這次沒有變更，沿用原本的值。', 'ys-cart-paynow' ), 'tone' => 'warning', 'dashicon' => 'warning', 'attrs' => [ 'role' => 'status' ] ] );
 		}
 		if ( '' !== $missing_notice ) { self::render_missing_notice( $missing_notice ); }
 		if ( ! $enabled ) {
@@ -91,7 +107,7 @@ final class PaynowSettings {
 		self::render_status_card( __( '物流方法', 'ys-cart-paynow' ), sprintf( __( '%d 個', 'ys-cart-paynow' ), count( self::METHODS ) ) );
 		YSAdminKpiPartial::grid_close();
 		YSAdminFormPartial::render( [
-			'id' => 'ys-cart-paynow-settings-form', 'action' => admin_url( 'admin-post.php' ),
+			'id' => self::FORM_ID, 'action' => admin_url( 'admin-post.php' ),
 			'hidden' => [ 'action' => 'ys_cart_paynow_save_settings' ],
 			'body' => static function () use ( $ec, $account, $has_apicode, $missing_notice, $store_callback, $status_callback, $map_url ): void {
 				wp_nonce_field( self::NONCE_ACTION );
@@ -112,6 +128,11 @@ final class PaynowSettings {
 				}
 				YSAdminLayoutPartial::stack_close();
 				YSAdminSurfacePartial::close();
+				YSAdminSurfacePartial::open( [ 'title' => __( '黑貓宅配', 'ys-cart-paynow' ) ] );
+				YSAdminLayoutPartial::stack_open();
+				self::render_input( 'shipping_paynow_tcat_weight', __( '預設包裹重量（公斤）', 'ys-cart-paynow' ), (string) $ec->get_setting( 'shipping_paynow_tcat_weight', '5' ), __( '黑貓建單一律送這個重量，不使用商品重量。留空為 5 公斤；PayNow 上限 20 公斤。', 'ys-cart-paynow' ), 'number', [ 'min' => '0.01', 'max' => '20', 'step' => '0.01', 'inputmode' => 'decimal' ] );
+				YSAdminLayoutPartial::stack_close();
+				YSAdminSurfacePartial::close();
 				self::render_methods();
 				YSAdminSurfacePartial::open( [ 'title' => __( 'PayNow 後台要填的網址', 'ys-cart-paynow' ) ] );
 				YSAdminLayoutPartial::stack_open();
@@ -128,12 +149,6 @@ final class PaynowSettings {
 				self::render_copy_url( 'paynow-map-url', __( '選店 API（POST）', 'ys-cart-paynow' ), $map_url, __( '給自建前台呼叫，不要貼到 PayNow 後台。', 'ys-cart-paynow' ) );
 				YSAdminTextPartial::render( [ 'text' => __( '搭配 sdk/ys-cart-paynow-headless.js 與 skills/ys-cart-paynow-headless.md 使用。', 'ys-cart-paynow' ), 'tone' => 'muted' ] );
 				YSAdminLayoutPartial::stack_close();
-				YSAdminSurfacePartial::close();
-				YSAdminSurfacePartial::open( [ 'title' => __( '儲存設定', 'ys-cart-paynow' ) ] );
-				YSAdminLayoutPartial::cluster_open( [ 'justify' => 'start' ] );
-				YSAdminButtonPartial::render( [ 'label' => __( '儲存 PayNow 設定', 'ys-cart-paynow' ), 'variant' => 'primary', 'type' => 'submit' ] );
-				YSAdminButtonPartial::render( [ 'label' => __( '前往物流設定', 'ys-cart-paynow' ), 'variant' => 'secondary', 'href' => admin_url( 'admin.php?page=ys-ec-shipping' ) ] );
-				YSAdminLayoutPartial::cluster_close();
 				YSAdminSurfacePartial::close();
 			},
 		] );
@@ -218,8 +233,8 @@ final class PaynowSettings {
 	}
 
 	private static function is_provider_enabled(): bool {
-		if ( class_exists( '\\YangSheep\\Ecommerce\\Providers\\YSProviderLifecycleState' ) ) {
-			return \YangSheep\Ecommerce\Providers\YSProviderLifecycleState::is_provider_enabled( 'ys_paynow', Plugin::manifest() );
+		if ( class_exists( '\\YangSheep\\Ecommerce\\Core\\Provider\\YSProviderLifecycleState' ) ) {
+			return \YangSheep\Ecommerce\Core\Provider\YSProviderLifecycleState::is_provider_enabled( 'ys_paynow', Plugin::manifest() );
 		}
 		return (bool) YSEcommerce::get_instance()->get_setting( 'paynow_enabled', '0' );
 	}

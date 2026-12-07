@@ -57,7 +57,20 @@ namespace YangSheep\YSCartPaynow\Shipping\Paynow {
 	}
 }
 namespace YangSheep\Ecommerce\Admin {
-	final class YSAdminApp { public static function open(...$args): void { echo '<main>'; } public static function close(): void { echo '</main>'; } }
+	final class YSAdminApp {
+		public static array $args = [];
+		public static function open(...$args): void {
+			self::$args = $args;
+			echo '<main><header data-central="page-head">';
+			foreach (($args[2] ?? []) as $a) { echo '<a data-head-action href="' . \esc_attr($a['href'] ?? '') . '">' . \esc_html($a['label'] ?? '') . '</a>'; }
+			if (isset($args[4]['save']['form'])) { echo '<button data-head-save type="submit" form="' . \esc_attr($args[4]['save']['form']) . '">' . \esc_html($args[4]['save']['label'] ?? '') . '</button>'; }
+			echo '</header>';
+		}
+		public static function close(): void { echo '</main>'; }
+	}
+}
+namespace YangSheep\Ecommerce\Core\Provider {
+	final class YSProviderLifecycleState { public static bool $enabled = true; public static function is_provider_enabled($id, $manifest = []): bool { return self::$enabled && 'ys_paynow' === $id; } }
 }
 namespace YangSheep\Ecommerce\Admin\Partials {
 	final class YSAdminKpiPartial { public static function grid_open(): void { echo '<div data-central="kpi-grid">'; } public static function grid_close(): void { echo '</div>'; } public static function card(array $a): void { echo '<div data-central="kpi-card">' . \esc_html($a['label']) . ':' . \esc_html($a['value']) . '</div>'; } }
@@ -80,7 +93,7 @@ namespace YangSheep\Ecommerce\Admin\Partials {
 		}
 		public static function close(): void { echo '</div>'; }
 	}
-	final class YSAdminFormPartial { public static function render(array $a): void { echo '<form data-central="form" method="post" action="' . \esc_attr($a['action'] ?? '') . '">'; foreach (($a['hidden'] ?? []) as $k => $v) { echo '<input type="hidden" name="' . \esc_attr($k) . '" value="' . \esc_attr($v) . '">'; } ($a['body'])(); echo '</form>'; } }
+	final class YSAdminFormPartial { public static function render(array $a): void { echo '<form id="' . \esc_attr($a['id'] ?? '') . '" data-central="form" method="post" action="' . \esc_attr($a['action'] ?? '') . '">'; foreach (($a['hidden'] ?? []) as $k => $v) { echo '<input type="hidden" name="' . \esc_attr($k) . '" value="' . \esc_attr($v) . '">'; } ($a['body'])(); echo '</form>'; } }
 }
 namespace {
 	$root = dirname(__DIR__, 2);
@@ -108,11 +121,19 @@ namespace {
 	pn_check('manual link clarifies active credential fields', str_contains($html, '請以本頁的會員帳號與 API 密碼欄位為準。'));
 	pn_check('four status cards use central KPI component', substr_count($html, 'data-central="kpi-card"') === 4);
 	pn_check('all sender labels precede controls', preg_match('/<label[^>]*>寄件地址<\/label>.*?<input[^>]*name="shipping_paynow_sender_address"/s', $html) === 1);
-	pn_check('central form and save row', str_contains($html, 'data-central="form"') && str_contains($html, 'data-central="cluster"') && str_contains($html, 'type="submit"') && str_contains($html, '儲存 PayNow 設定'));
-	pn_check('save row follows all settings cards', strpos($html, '儲存 PayNow 設定') > strpos($html, 'Headless 開發者'));
+	$form_html = preg_match('/<form\b.*?<\/form>/s', $html, $form_match) ? $form_match[0] : '';
+	$head = \YangSheep\Ecommerce\Admin\YSAdminApp::$args;
+	pn_check('page-head save is bound to the central settings form', ($head[4]['save']['form'] ?? '') === 'ys-cart-paynow-settings-form' && ($head[4]['save']['label'] ?? '') === '儲存 PayNow 設定' && str_contains($html, '<form id="ys-cart-paynow-settings-form" data-central="form"'));
+	pn_check('no second save row inside the settings form', $form_html !== '' && !str_contains($form_html, 'type="submit"') && !str_contains($form_html, '儲存 PayNow 設定') && !str_contains($form_html, '<h2>儲存設定</h2>'));
+	pn_check('shipping settings link moved to page-head actions', 1 === count(array_filter($head[2] ?? [], static fn($a) => is_array($a) && ($a['label'] ?? '') === '前往物流設定' && ($a['href'] ?? '') === 'https://example.invalid/wp-admin/admin.php?page=ys-ec-shipping')) && !str_contains($form_html, '前往物流設定'));
+	pn_check('provider status card reads core lifecycle state', str_contains($html, '供應商狀態:已啟用') && !str_contains($html, 'PayNow 物流供應商尚未啟用'));
+	pn_check('TCAT parcel weight field defaults to reference 5 kg', preg_match('/<input id="shipping_paynow_tcat_weight" type="number" name="shipping_paynow_tcat_weight" value="5"[^>]*max="20"/', $html) === 1);
 	pn_check('all four shipping methods remain documented', str_contains($html, 'PayNow 7-ELEVEN 超商取貨') && str_contains($html, 'PayNow 全家超商取貨') && str_contains($html, 'PayNow 萊爾富超商取貨') && str_contains($html, 'PayNow 黑貓宅配'));
 	pn_check('no inline CSS', !preg_match('/\sstyle=|\.style\./', $html));
 	pn_check('no native dialogs or network in copy glue', !preg_match('/\b(?:fetch|alert|prompt|confirm)\s*\(/', $html));
+	\YangSheep\Ecommerce\Core\Provider\YSProviderLifecycleState::$enabled = false; $GLOBALS['pn_settings']['paynow_enabled'] = '1'; $html = pn_render();
+	pn_check('core lifecycle disabled wins over legacy enabled key', str_contains($html, '供應商狀態:未啟用') && str_contains($html, 'PayNow 物流供應商尚未啟用'));
+	\YangSheep\Ecommerce\Core\Provider\YSProviderLifecycleState::$enabled = true; unset($GLOBALS['pn_settings']['paynow_enabled']);
 	$GLOBALS['pn_plain_rest'] = true; $html = pn_render();
 	pn_check('plain permalink callback appends token with ampersand', str_contains(html_entity_decode($html), 'rest_route=/ys-ecommerce/v1/paynow/status-callback&token='));
 	$GLOBALS['pn_plain_rest'] = false;
@@ -134,6 +155,20 @@ namespace {
 	$encrypted = $GLOBALS['pn_settings']['shipping_paynow_apicode'] ?? ''; $_POST['shipping_paynow_apicode'] = '';
 	try { \YangSheep\YSCartPaynow\Admin\PaynowSettings::handle_save(); } catch (\RuntimeException $e) {}
 	pn_check('blank password preserves stored ciphertext', ($GLOBALS['pn_settings']['shipping_paynow_apicode'] ?? '') === $encrypted && $encrypted !== '');
+	$_POST['shipping_paynow_tcat_weight'] = '2.5';
+	try { \YangSheep\YSCartPaynow\Admin\PaynowSettings::handle_save(); } catch (\RuntimeException $e) {}
+	pn_check('valid TCAT parcel weight saved', ($GLOBALS['pn_settings']['shipping_paynow_tcat_weight'] ?? null) === '2.5' && !str_contains($GLOBALS['pn_redirect'] ?? '', 'tcat_weight_kept'));
+	foreach (['25', '20.5', '1.2345', '0', '-1', 'abc'] as $bad_weight) {
+		$_POST['shipping_paynow_tcat_weight'] = $bad_weight;
+		try { \YangSheep\YSCartPaynow\Admin\PaynowSettings::handle_save(); } catch (\RuntimeException $e) {}
+		pn_check('out-of-contract TCAT parcel weight ' . $bad_weight . ' keeps saved value and tells the operator', ($GLOBALS['pn_settings']['shipping_paynow_tcat_weight'] ?? null) === '2.5' && str_contains($GLOBALS['pn_redirect'] ?? '', 'updated=1&tcat_weight_kept=1'));
+	}
+	$_GET['tcat_weight_kept'] = '1'; $kept_html = pn_render(); unset($_GET['tcat_weight_kept']);
+	pn_check('kept TCAT parcel weight shows a central warning', str_contains($kept_html, '黑貓預設包裹重量需在 20 公斤以內') && substr_count($kept_html, 'value="2.5"') === 1);
+	$_POST['shipping_paynow_tcat_weight'] = '';
+	try { \YangSheep\YSCartPaynow\Admin\PaynowSettings::handle_save(); } catch (\RuntimeException $e) {}
+	pn_check('blank TCAT parcel weight returns to reference default', ($GLOBALS['pn_settings']['shipping_paynow_tcat_weight'] ?? null) === '');
+	unset($_POST['shipping_paynow_tcat_weight']);
 	$before = $GLOBALS['pn_settings']; $GLOBALS['pn_nonce_bad'] = true; $_POST['shipping_paynow_user_account'] = 'changed';
 	try { \YangSheep\YSCartPaynow\Admin\PaynowSettings::handle_save(); } catch (\RuntimeException $e) {}
 	pn_check('invalid nonce causes zero setting writes', $before === $GLOBALS['pn_settings']); $GLOBALS['pn_nonce_bad'] = false;

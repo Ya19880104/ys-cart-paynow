@@ -63,6 +63,13 @@ class YSPaynowShippingTcat extends YSPaynowShipping {
 		return self::TEMP_CODES[ $temperature ] ?? self::TEMP_CODES[ self::TEMP_NORMAL ];
 	}
 
+	/** 黑貓建單的 Weight：PayNow 設定頁的預設包裹重量，未填為 5 公斤（與參考實作相同）。 */
+	public function get_parcel_weight(): string {
+		$weight = trim( (string) $this->get_paynow_option( 'tcat_weight', '' ) );
+
+		return '' === $weight ? '5' : $weight;
+	}
+
 	public static function get_temperature_labels(): array {
 		return self::TEMP_LABELS;
 	}

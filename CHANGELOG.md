@@ -8,6 +8,12 @@
 - Receive shipping-status callbacks with a persistent site token, shipment binding, status CAS and durable replay protection. Keep callback routes available while logistics methods are disabled without changing orders.
 - Show the two merchant callback URLs separately from headless API documentation, with accessible copy controls, credential notices and central admin form components.
 - Preserve the store-selection return context and serve callback HTML and provider acknowledgements with their required content types.
+- Send TotalAmount as a string in the shipment request, PassCode and request log, so an integer order total produces the same request as the existing shipping integration.
+- Accept shipping-status callbacks with any content type (the body-size limit still applies) and read form fields first, then a JSON or form-encoded raw body. Accept multipart/form-data on the store-selection return.
+- Return `data.ShipStatus` from the manual shipment status inquiry so the order shipping status can advance.
+- Send the TCAT parcel weight from a new default parcel weight setting on the PayNow settings page (blank uses 5 kg, up to 20 kg) instead of product weights, matching the existing shipping integration.
+- Move the settings save button to the page header, bound to the settings form, and move the shipping settings link into the header actions.
+- Read the provider status card from the core provider lifecycle class in its correct namespace.
 
 ## [1.1.12] - 2026-09-13
 

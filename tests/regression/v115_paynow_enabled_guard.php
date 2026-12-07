@@ -72,7 +72,7 @@ v115_check(
 
 v115_check(
 	'PayNow settings page uses Chinese YS CART copy',
-	false !== strpos($settings, "YSAdminApp::open( __( 'PayNow 物流設定', 'ys-cart-paynow' ), __( '金物流 / PayNow', 'ys-cart-paynow' ) )")
+	false !== strpos($settings, "YSAdminApp::open( __( 'PayNow 物流設定', 'ys-cart-paynow' ), __( '金物流 / PayNow', 'ys-cart-paynow' ), ")
 		&& false !== strpos($settings, '供應商狀態')
 		&& false !== strpos($settings, 'API 基本設定')
 		&& false !== strpos($settings, '儲存 PayNow 設定')

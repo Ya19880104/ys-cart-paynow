@@ -6,6 +6,8 @@
  * - JsonOrder 密文被切成不到 24 字的片段時，長度 8 字以上、而且是本次密文子字串的片段一律遮掉；
  * - 地址去掉郵遞區號前綴的版本也要遮；
  * - request() 一進來就清掉上一筆回應暫存，沒送出的請求不能寫出上一筆的摘要。
+ * 外洩判定先把記錄裡任何層數的 \uXXXX（大小寫十六進位都收）還原再比對，並要求遮罩後不得殘留 \u 加 4 碼十六進位；
+ * 另有大寫十六進位（.NET 會輸出這種）的輸入，只還原一種大小寫的實作會被抓到。
  * 回傳值、判定與請求次數都不變。離線執行，所有值都是合成值。
  * 用法：php tests/regression/v129_paynow_create_failure_log_hardening.php [外掛根目錄]
  */
@@ -72,13 +74,27 @@ namespace {
 	function ctx_of( array $events ): array { return is_array( $events[0][1][2] ?? null ) ? $events[0][1][2] : []; }
 	/** 記錄裡所有字串（含巢狀）。 */
 	function strings_of( $value ): array { if ( is_string( $value ) ) { return [ $value ]; } if ( ! is_array( $value ) ) { return []; } $out = []; foreach ( $value as $v ) { $out = array_merge( $out, strings_of( $v ) ); } return $out; }
-	/** 個資的原樣與 JSON \uXXXX 形式都不能出現；回傳找到的項目。 */
+	/** 判定用：把文字裡任何層數的 \uXXXX（大小寫十六進位都收）還原成 UTF-8；單獨的代理字元換成 ?。 */
+	function decode_escapes( string $s ): string {
+		$s = (string) preg_replace( '/\\\\+u([0-9a-fA-F]{4})/', '\\\\u$1', $s );
+		return (string) preg_replace_callback( '/(?:\\\\u[0-9a-fA-F]{4})+/', static function ( array $m ): string {
+			$d = json_decode( '"' . $m[0] . '"' );
+			if ( is_string( $d ) ) { return $d; }
+			return (string) preg_replace_callback( '/\\\\u([0-9a-fA-F]{4})/', static function ( array $u ): string { $c = hexdec( $u[1] ); return ( $c >= 0xD800 && $c <= 0xDFFF ) ? '?' : (string) json_decode( '"\\u' . $u[1] . '"' ); }, $m[0] );
+		}, $s );
+	}
+	/** 把 \uxxxx 的十六進位改成大寫（.NET 的 JSON 會輸出這種）。 */
+	function upper_hex( string $s ): string { return (string) preg_replace_callback( '/\\\\u([0-9a-fA-F]{4})/', static fn( array $m ): string => '\\u' . strtoupper( $m[1] ), $s ); }
+	/** 文字裡殘留的 \u 加 4 碼十六進位（任何層數、任何大小寫）個數。 */
+	function residual_escapes( array $strings ): int { $n = 0; foreach ( $strings as $s ) { $n += (int) preg_match_all( '/\\\\u[0-9a-fA-F]{4}/', $s ); } return $n; }
+	/** 個資的原樣、JSON \uXXXX 形式，以及把記錄裡的跳脫全部還原後，都不能出現；回傳找到的項目。 */
 	function leaks( array $events, array $values ): array {
 		$found = [];
 		foreach ( strings_of( $events ) as $s ) {
+			$decoded = decode_escapes( $s );
 			foreach ( $values as $v ) {
 				$escaped = trim( (string) json_encode( $v ), '"' );
-				if ( str_contains( $s, $v ) || str_contains( $s, $escaped ) || str_contains( $s, str_replace( '\\', '\\\\', $escaped ) ) ) { $found[] = $v; }
+				if ( str_contains( $s, $v ) || str_contains( $s, $escaped ) || str_contains( $s, str_replace( '\\', '\\\\', $escaped ) ) || str_contains( $decoded, $v ) ) { $found[] = $v; }
 			}
 		}
 		return array_values( array_unique( $found ) );
@@ -98,17 +114,34 @@ namespace {
 	check( 'unicode-escaped personal echo: no personal data in raw or \\u form', 1 === count( $ev ) && [] === $found );
 	check( 'unicode-escaped personal echo: message still readable', str_contains( (string) ( ctx_of( $ev )['paynow_error_msg'] ?? '' ), 'invalid' ) );
 	check( 'unicode-escaped personal echo: return value unchanged and sent once', $r === [ 'success' => false, 'message' => MSG_UNCONFIRMED ] && 1 === $n );
+	check( 'unicode-escaped personal echo: no \\u escape left after redaction', 1 === count( $ev ) && 0 === residual_escapes( strings_of( $ev ) ) );
+
+	// 1U. 同樣的個資回顯，但 \u 後面的十六進位是大寫（.NET 風格）。
+	$sample = upper_hex( wp_json_encode( [ 'n' => '合成收件人甲' ] ) );
+	check( 'uppercase input really uses uppercase A-F hex and no lowercase hex', 1 === preg_match( '/\\\\u[0-9A-F]*[A-F]/', $sample ) && 0 === preg_match( '/\\\\u[0-9a-fA-F]{0,3}[a-f]/', $sample ) );
+	$upper_echo = function ( $u, $a ) { $p = sent_params( $a ); return resp( json_encode( [ 'Status' => 'F', 'ErrorMsg' => 'invalid ' . upper_hex( wp_json_encode( array_intersect_key( $p, array_flip( PERSONAL_KEYS ) ) ) ) ] ) ); };
+	[ $r, $n, $ev ] = run_create( $upper_echo, $input );
+	$found = leaks( $ev, $personal );
+	if ( [] !== $found ) { echo 'DIAG uppercase leaked ' . count( $found ) . ' personal value(s)' . PHP_EOL; }
+	check( 'uppercase-hex personal echo: no personal data in any form and no \\u escape left', 1 === count( $ev ) && [] === $found && 0 === residual_escapes( strings_of( $ev ) ) && str_contains( (string) ( ctx_of( $ev )['paynow_error_msg'] ?? '' ), 'invalid' ) );
+	$html_upper = '<html><body><p>收件人 ' . upper_hex( trim( wp_json_encode( '合成收件人甲' ), '"' ) ) . ' 門市 ' . upper_hex( trim( wp_json_encode( '合成門市地址九號' ), '"' ) ) . '</p></body></html>';
+	[ $r, $n, $ev ] = run_create( resp( $html_upper, 200, 'text/html; charset=utf-8' ), $input );
+	check( 'HTML body with uppercase \\u escapes: excerpt has no personal data and no \\u escape left', 'non_json' === ( ctx_of( $ev )['reason'] ?? '' ) && [] === leaks( $ev, $personal ) && 0 === residual_escapes( strings_of( $ev ) ) && str_starts_with( (string) ( ctx_of( $ev )['body_excerpt'] ?? '' ), '收件人 [redacted]' ) );
 
 	// 2. ErrorMsg 夾整包 wp_json_encode($params) 明文回顯。
 	$full_echo = function ( $u, $a ) { return resp( json_encode( [ 'Status' => 'F', 'ErrorMsg' => wp_json_encode( sent_params( $a ) ) ] ) ); };
 	[ $r, $n, $ev ] = run_create( $full_echo, $input );
 	check( 'full params echo: no personal data, API code or full account in any form', 1 === count( $ev ) && [] === leaks( $ev, array_merge( $personal, [ 'Syn14apicode!x', 'synthetic-merchant-77' ] ) ) );
+	check( 'full params echo: no \\u escape left after redaction', 1 === count( $ev ) && 0 === residual_escapes( strings_of( $ev ) ) );
 	// 同一份明文不截 200 字直接過去機密函式：後段欄位也要遮到。
 	$GLOBALS['responses'] = []; $GLOBALS['calls'] = []; L::$events = [];
 	$redact = new \ReflectionMethod( R::class, 'diagnostic_text' );
 	$plain = wp_json_encode( [ 'user_account' => 'synthetic-merchant-77', 'OrderNo' => 'YSLABCDEF0123456789A', 'Receiver_Name' => '合成收件人甲', 'Receiver_Phone' => '0912345678', 'Receiver_Email' => 'rcv@example.invalid', 'Receiver_address' => '合成門市地址九號', 'Sender_Name' => '合成寄件人乙', 'Sender_Phone' => '0987654321', 'Sender_address' => '100合成寄件地址', 'Remark' => '' ] );
 	$out = (string) $redact->invoke( null, 'echo ' . $plain, [ '合成收件人甲', '0912345678', 'rcv@example.invalid', '合成門市地址九號', '合成寄件人乙', '0987654321', '100合成寄件地址' ], 'synthetic-merchant-77', 5000 );
 	check( 'redactor: \\u-escaped values are decoded before matching, nothing left in any form', [] === leaks( [ $out ], $personal ) && str_contains( $out, 'YSLABCDEF0123456789A' ) );
+	check( 'redactor: no \\u escape left after redaction', 0 === residual_escapes( [ $out ] ) );
+	$out_upper = (string) $redact->invoke( null, 'echo ' . upper_hex( $plain ), [ '合成收件人甲', '0912345678', 'rcv@example.invalid', '合成門市地址九號', '合成寄件人乙', '0987654321', '100合成寄件地址' ], 'synthetic-merchant-77', 5000 );
+	check( 'redactor: uppercase-hex \\u values are decoded too, nothing left in any form', [] === leaks( [ $out_upper ], $personal ) && 0 === residual_escapes( [ $out_upper ] ) && str_contains( $out_upper, 'YSLABCDEF0123456789A' ) );
 
 	// 3. 回應整段是 JSON 字串：用解開後的字串做摘要。
 	$json_string = json_encode( '<html><body><p>收件人 合成收件人甲 電話 0912345678 門市 合成門市地址九號</p></body></html>' );

@@ -5,6 +5,7 @@ namespace YangSheep\YSCartPaynow\Shipping\Paynow;
 defined( 'ABSPATH' ) || exit;
 
 use YangSheep\Ecommerce\Models\YSOrder;
+use YangSheep\Ecommerce\Utils\YSLogger;
 use YangSheep\Ecommerce\YSEcommerce;
 
 /** PayNow 物流的建單、查詢、取消與列印；不寫訂單／標籤狀態。 */
@@ -16,6 +17,9 @@ class YSPaynowShippingRequester {
 		'23' => '/Member/Order/PrintFamiFreezingC2CLabel', '24' => '/Member/Order/PrintFamiFreezingB2CLabel',
 		'06' => '/Member/Order/PrintBlackCatLabel', '36' => '/Member/Order/PrintBlackCatLabel',
 	];
+
+	/** 最後一次送出的回應中繼資料，只給建單失敗記錄用，不回傳、不存檔。 */
+	private array $last_http = [];
 
 	public function __construct( private YSPaynowShipping $shipping ) {}
 
@@ -31,6 +35,9 @@ class YSPaynowShippingRequester {
 		$amount = (string) $amount;
 		$description = preg_replace( '/[^A-Za-z0-9 \p{Han}]+/u', '', self::text( $order_data['product_name'] ?? '' ) );
 		if ( null === $description || ! function_exists( 'mb_substr' ) ) { return self::failure( __( '物流商品描述無法編碼。', 'ys-cart-paynow' ) ); }
+		// PayNow 建單文件 Receiver_Email 是必填；訪客訂單可以沒有 Email，這時改帶商店在 PayNow 設定的寄件人 Email，兩個都沒有才送空字串。
+		$sender_email = self::text( $order_data['sender_email'] ?? '' );
+		$receiver_email = self::text( $order_data['receiver_email'] ?? '' );
 		$params = [
 			'user_account' => $account, 'apicode' => $api, 'OrderNo' => $order_no,
 			'Logistic_service' => $service, 'Description' => mb_substr( $description, 0, 25 ),
@@ -38,10 +45,10 @@ class YSPaynowShippingRequester {
 			'PassCode' => YSPaynowProtocol::pass_code( $account, $order_no, $amount, $api ), 'EC' => 'WooCommerce',
 			'Receiver_Name' => self::text( $order_data['receiver_name'] ?? '' ),
 			'Receiver_Phone' => self::text( $order_data['receiver_phone'] ?? '' ),
-			'Receiver_Email' => self::text( $order_data['receiver_email'] ?? '' ),
+			'Receiver_Email' => '' !== $receiver_email ? $receiver_email : $sender_email,
 			'Sender_Name' => self::text( $order_data['sender_name'] ?? '' ),
 			'Sender_Phone' => self::text( $order_data['sender_phone'] ?? '' ),
-			'Sender_Email' => self::text( $order_data['sender_email'] ?? '' ),
+			'Sender_Email' => $sender_email,
 			'Sender_address' => self::text( $order_data['sender_zipcode'] ?? '' ) . self::text( $order_data['sender_address'] ?? '' ), 'Remark' => '',
 		];
 		if ( 'cvs' === $this->shipping->get_type() ) {
@@ -66,10 +73,14 @@ class YSPaynowShippingRequester {
 		$encrypted = YSPaynowProtocol::encrypt_order( $params );
 		if ( '' === $encrypted ) { return self::failure( __( '物流請求加密失敗。', 'ys-cart-paynow' ) ); }
 		$response = $this->request( '/api/Orderapi/Add_Order', 'POST', [ 'JsonOrder' => $encrypted ] );
-		if ( ! $response['success'] ) { return $response; }
+		// 下面幾個失敗只多寫一筆去機密的回應摘要；回傳值、判定與「不重送」都照舊。
+		if ( ! $response['success'] ) { $this->log_create_failure( isset( $this->last_http['transport_error'] ) ? 'transport_error' : 'http_status', null, $order_data, $params, $encrypted ); return $response; }
 		$data = json_decode( $response['body'], true );
-		if ( ! is_array( $data ) || 'F' === ( $data['Status'] ?? null ) || '' === self::text( $data['LogisticNumber'] ?? '' ) ) { return self::failure( __( 'PayNow 未確認物流單建立成功。', 'ys-cart-paynow' ) ); }
-		if ( isset( $data['OrderNo'] ) && self::text( $data['OrderNo'] ) !== $order_no ) { return self::failure( __( '物流回覆的訂單編號不符。', 'ys-cart-paynow' ) ); }
+		if ( ! is_array( $data ) || 'F' === ( $data['Status'] ?? null ) || '' === self::text( $data['LogisticNumber'] ?? '' ) ) {
+			$this->log_create_failure( ! is_array( $data ) ? 'non_json' : ( 'F' === ( $data['Status'] ?? null ) ? 'status_f' : 'missing_logistic_number' ), is_array( $data ) ? $data : null, $order_data, $params, $encrypted );
+			return self::failure( __( 'PayNow 未確認物流單建立成功。', 'ys-cart-paynow' ) );
+		}
+		if ( isset( $data['OrderNo'] ) && self::text( $data['OrderNo'] ) !== $order_no ) { $this->log_create_failure( 'order_no_mismatch', $data, $order_data, $params, $encrypted ); return self::failure( __( '物流回覆的訂單編號不符。', 'ys-cart-paynow' ) ); }
 		$data = self::without_secrets( $data, $api );
 		$data['OrderNo'] = $order_no;
 		$data['TotalAmount'] = $amount;
@@ -150,10 +161,85 @@ class YSPaynowShippingRequester {
 		if ( ! in_array( $base, [ 'https://logistic.paynow.com.tw', 'https://testlogistic.paynow.com.tw' ], true ) || '' === $this->shipping->get_user_account() || '' === $this->shipping->get_apicode() ) { return self::failure( __( 'PayNow 商店設定不完整。', 'ys-cart-paynow' ) ); }
 		$args = [ 'method' => $method, 'timeout' => $timeout, 'httpversion' => '1.0', 'blocking' => true, 'headers' => [ 'Content-Type' => 'application/x-www-form-urlencoded' ] ];
 		if ( 'GET' !== $method ) { $args['body'] = $body; }
+		$this->last_http = [];
 		$response = wp_remote_request( $base . $path, $args );
+		if ( is_wp_error( $response ) ) {
+			$this->last_http = [ 'transport_error' => $response ];
+		} else {
+			$type = function_exists( 'wp_remote_retrieve_header' ) ? wp_remote_retrieve_header( $response, 'content-type' ) : '';
+			$this->last_http = [ 'http_status' => wp_remote_retrieve_response_code( $response ), 'content_type' => is_array( $type ) ? implode( ', ', array_filter( $type, 'is_string' ) ) : ( is_string( $type ) ? $type : '' ), 'body' => wp_remote_retrieve_body( $response ) ];
+		}
 		if ( is_wp_error( $response ) || 200 !== wp_remote_retrieve_response_code( $response ) ) { return self::failure( __( 'PayNow 連線未完成，請核對物流單狀態後再操作。', 'ys-cart-paynow' ) ); }
 		return [ 'success' => true, 'body' => wp_remote_retrieve_body( $response ) ];
 	}
+
+	/**
+	 * 建單送出後沒確認成功時，寫一筆回應摘要到外掛記錄（channel paynow_shipping）。
+	 * 不寫 API 密碼、JsonOrder 密文、PassCode、完整會員帳號（只留末 2 碼）與收件人、寄件人資料；
+	 * 非 JSON 回應只記長度、Content-Type 和去機密後的前 200 字。記錄失敗不影響建單結果。
+	 */
+	private function log_create_failure( string $reason, ?array $data, array $order_data, #[\SensitiveParameter] array $params, #[\SensitiveParameter] string $encrypted ): void {
+		try {
+			if ( [] === $this->last_http || ! class_exists( YSLogger::class ) ) { return; }
+			$account = is_string( $params['user_account'] ?? null ) ? $params['user_account'] : '';
+			$secrets = [ $encrypted, rawurlencode( $encrypted ), urlencode( $encrypted ) ];
+			foreach ( [ 'apicode', 'PassCode', 'Receiver_Name', 'Receiver_Phone', 'Receiver_Email', 'Receiver_address', 'Sender_Name', 'Sender_Phone', 'Sender_Email', 'Sender_address' ] as $field ) {
+				if ( is_scalar( $params[ $field ] ?? null ) ) { $secrets[] = (string) $params[ $field ]; }
+			}
+			$empty = [];
+			foreach ( $params as $field => $value ) { if ( is_string( $field ) && '' === $value ) { $empty[] = $field; } }
+			$context = [
+				'reason' => $reason, 'order_id' => (int) ( $order_data['order_id'] ?? 0 ), 'order_no' => self::text( $params['OrderNo'] ?? '' ),
+				'service' => self::text( $params['Logistic_service'] ?? '' ), 'deliver_mode' => self::text( $params['DeliverMode'] ?? '' ),
+				'user_account_tail' => self::account_tail( $account ), 'empty_fields' => $empty,
+			];
+			if ( isset( $this->last_http['transport_error'] ) ) {
+				$error = $this->last_http['transport_error'];
+				$context['transport_code'] = self::diagnostic_text( method_exists( $error, 'get_error_code' ) ? (string) $error->get_error_code() : '', $secrets, $account, 60 );
+				$context['transport_message'] = self::diagnostic_text( method_exists( $error, 'get_error_message' ) ? (string) $error->get_error_message() : '', $secrets, $account );
+			} else {
+				$body = is_string( $this->last_http['body'] ?? null ) ? $this->last_http['body'] : '';
+				$context['http_status'] = (int) ( $this->last_http['http_status'] ?? 0 );
+				$context['content_type'] = substr( (string) preg_replace( '/[^\x20-\x7E]/', '', (string) ( $this->last_http['content_type'] ?? '' ) ), 0, 100 );
+				$context['body_length'] = strlen( $body );
+				if ( null === $data ) {
+					$context['body_excerpt'] = self::diagnostic_text( $body, $secrets, $account );
+				} else {
+					$fields = array_change_key_case( $data, CASE_LOWER );
+					foreach ( [ 'paynow_status' => 'status', 'paynow_error_code' => 'errorcode', 'paynow_error_msg' => 'errormsg', 'paynow_return_msg' => 'returnmsg' ] as $key => $field ) {
+						if ( is_scalar( $fields[ $field ] ?? null ) ) { $context[ $key ] = self::diagnostic_text( (string) $fields[ $field ], $secrets, $account ); }
+					}
+					$context['response_fields'] = array_slice( array_values( array_filter( array_keys( $data ), static fn( $field ) => is_string( $field ) && 1 === preg_match( '/^[A-Za-z0-9_]{1,40}$/D', $field ) ) ), 0, 30 );
+				}
+			}
+			YSLogger::error( 'paynow_shipping', 'PayNow 建立物流單沒有確認成功，已記下回應摘要。', $context );
+		} catch ( \Throwable $e ) {
+			unset( $e );
+		}
+	}
+
+	/** 去機密後的單行文字：拿掉 HTML 與控制字元，遮掉密碼、密文、PassCode、個資，會員帳號只留末 2 碼，最多 $limit 字。 */
+	private static function diagnostic_text( string $text, #[\SensitiveParameter] array $secrets, #[\SensitiveParameter] string $account, int $limit = 200 ): string {
+		// 先還原 %XX 與 JSON 的 \/，被切開的密文才會接回一整段，下面才遮得到。
+		$text = str_replace( '\\/', '/', rawurldecode( $text ) );
+		$text = function_exists( 'mb_scrub' ) ? mb_scrub( $text, 'UTF-8' ) : (string) preg_replace( '/[^\x09\x0A\x0D\x20-\x7E]/', '?', $text );
+		$text = (string) preg_replace( '#<(script|style)\b[^>]*>.*?</\1\s*>#is', ' ', $text );
+		$text = html_entity_decode( strip_tags( $text ), ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+		$text = (string) preg_replace( '/[\x00-\x1F\x7F]+/u', ' ', $text );
+		usort( $secrets, static fn( $a, $b ) => strlen( (string) $b ) <=> strlen( (string) $a ) );
+		foreach ( $secrets as $secret ) {
+			$secret = (string) $secret;
+			if ( ( function_exists( 'mb_strlen' ) ? mb_strlen( $secret, 'UTF-8' ) : strlen( $secret ) ) >= 2 ) { $text = str_ireplace( $secret, '[redacted]', $text ); }
+		}
+		if ( '' !== $account ) { $text = str_ireplace( $account, self::account_tail( $account ), $text ); }
+		$text = (string) preg_replace( '/[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}/i', '[email]', $text );
+		$text = (string) preg_replace( '/(?:\+?886[\s\-]?|0)9(?:[\s\-]?\d){8}/', '[phone]', $text );
+		$text = (string) preg_replace( '#[A-Za-z0-9+/]{24,}={0,2}#', '[redacted]', $text );
+		$text = trim( (string) preg_replace( '/\s+/u', ' ', $text ) );
+		return function_exists( 'mb_substr' ) ? mb_substr( $text, 0, $limit, 'UTF-8' ) : substr( $text, 0, $limit );
+	}
+
+	private static function account_tail( #[\SensitiveParameter] string $account ): string { return '' === $account ? '' : '**' . substr( $account, -2 ); }
 
 	private function bound_label( string $number, array $context = [] ): ?object {
 		global $wpdb;

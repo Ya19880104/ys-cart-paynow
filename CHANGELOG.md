@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.1.15] - 2026-12-09
+
+### Added
+
+- Write one error log entry (channel `paynow_shipping`) when a shipment creation request was sent but PayNow did not confirm it: non-200 HTTP status, transport error, non-JSON response, Status F, missing LogisticNumber or a mismatched OrderNo. The entry records the reason, HTTP status, Content-Type, body length, and the response Status, error code and messages; a non-JSON response records only its first 200 characters after redaction. The API code, request ciphertext, PassCode and recipient and sender details are not logged, and the member account keeps only its last 2 characters. The creation result is unchanged and the request is not resent.
+
+### Fixed
+
+- Send the PayNow sender email as `Receiver_Email` when the order has no email, instead of an empty value.
+
 ## [1.1.14] - 2026-12-08
 
 ### Fixed

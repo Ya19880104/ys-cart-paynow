@@ -2,7 +2,7 @@
 
 External PayNow logistics provider for YS CART.
 
-**v1.1.13 | Bundled YS Plugin Hub Client 2.0.7**
+**v1.1.14 | Bundled YS Plugin Hub Client 2.0.7**
 
 ## Requirements
 

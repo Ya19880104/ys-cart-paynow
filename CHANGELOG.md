@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.1.14] - 2026-12-08
+
+### Fixed
+
+- Pad the store-map API code with NUL bytes to a multiple of 8 before Triple DES encryption, so a code whose length is not a multiple of 8 no longer fails to open the store map; an encryption failure is logged without the code.
+
 ## [1.1.13] - 2026-12-07
 
 ### Fixed

@@ -88,7 +88,8 @@ check('pure protocol helper available',class_exists(P::class));
 if(class_exists(P::class)){
  foreach($fixture['orders'] as $i=>$v){check('WC byte golden order '.$i,P::encrypt_order($v['input'])===$v['ciphertext']);}
  check('WC byte golden map',P::encrypt_map_apicode($fixture['map']['input'])===$fixture['map']['ciphertext']);
- check('map does not invent padding for a non-block input',P::encrypt_map_apicode('synthetic-api-123')==='');
+ // 非 8 倍數輸入照 TripleDES ECB + PaddingMode.Zeros 補 NUL；向量由 .NET 獨立算出。
+ check('map zero-pads a non-block input like the reference TripleDES',P::encrypt_map_apicode('synthetic-api-123')==='ijO/61KcGrRJ3FkBO4S2FLqfiTi6bfFs');
  check('PassCode preserves amount string',P::pass_code('synthetic-account','SHOP-42-2','123.40','synthetic-api-123')===$fixture['pass_new']);
  check('cancel PassCode uses logistic identity',P::pass_code('synthetic-account','LOG-42','123.40','synthetic-api-123')===$fixture['pass_cancel']);
 }

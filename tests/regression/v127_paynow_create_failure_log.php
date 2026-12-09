@@ -59,7 +59,8 @@ namespace {
 	const ORDER_NO = 'YSLABCDEF0123456789A';
 	const MSG_UNCONFIRMED = 'PayNow 未確認物流單建立成功。';
 	const MSG_TRANSPORT = 'PayNow 連線未完成，請核對物流單狀態後再操作。';
-	const ALLOWED_CONTEXT = [ 'reason', 'order_id', 'order_no', 'service', 'deliver_mode', 'user_account_tail', 'empty_fields', 'http_status', 'content_type', 'body_length', 'body_excerpt', 'paynow_status', 'paynow_error_code', 'paynow_error_msg', 'paynow_return_msg', 'response_fields', 'transport_code', 'transport_message' ];
+	// 1.1.19 起 JSON 回應多記 numbers_present（四種編號各自有沒有值，只有 true／false），由 v133 驗證內容。
+	const ALLOWED_CONTEXT = [ 'reason', 'order_id', 'order_no', 'service', 'deliver_mode', 'user_account_tail', 'empty_fields', 'http_status', 'content_type', 'body_length', 'body_excerpt', 'paynow_status', 'paynow_error_code', 'paynow_error_msg', 'paynow_return_msg', 'response_fields', 'numbers_present', 'transport_code', 'transport_message' ];
 	$personal = [ '合成收件人甲', '0912345678', 'rcv@example.invalid', '合成門市地址九號', '合成寄件人乙', '0987654321', 'snd@example.invalid', '合成寄件地址' ];
 	\YangSheep\Ecommerce\Models\YSOrder::$orders = [ 42 => [ 'total' => 150, 'billing_email' => 'rcv@example.invalid', 'cvs_store_id' => 'S001', 'cvs_store_name' => '合成門市', 'cvs_store_addr' => '合成門市地址九號' ] ];
 	$input = [ 'order_id' => 42, 'order_number' => 'EC20261208001', 'merchant_trade_no' => ORDER_NO, 'sender_name' => '合成寄件人乙', 'sender_phone' => '0987654321', 'sender_zipcode' => '100', 'sender_address' => '合成寄件地址',

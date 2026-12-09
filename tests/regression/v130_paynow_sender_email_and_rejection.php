@@ -82,7 +82,8 @@ namespace {
 	}
 	E::$settings['shop_email'] = '';
 	[$r,$p,$n] = create(extra: ['sender_email' => 'override@example.invalid']);
-	check('both sources empty: no HTTP and plain actionable error', $n === 0 && $r === ['success' => false, 'message' => '請先在 PayNow 物流設定填寫寄件人電子郵件。']);
+	// 1.1.19：沒送出就停下時回 provider_failed（核心記為失敗並放開建單鎖，補好設定可直接再建），不再是結果未知。
+	check('both sources empty: no HTTP and plain actionable error', $n === 0 && $r === ['success' => false, 'outcome' => 'provider_failed', 'automatic_retry_allowed' => false, 'message' => '請先在 PayNow 物流設定填寫寄件人電子郵件。']);
 	E::$settings['shipping_paynow_sender_email'] = 'sender@example.invalid';
 	[$r,$p,$n,$notes] = create('{"Status":"F","ErrorMsg":"請帶入寄件人電子郵件"}');
 	check('Status F exposes readable provider reason once', $n === 1 && $r === ['success' => false, 'outcome' => 'provider_failed', 'automatic_retry_allowed' => false, 'message' => 'PayNow 回覆：請帶入寄件人電子郵件']);

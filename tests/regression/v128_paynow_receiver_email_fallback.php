@@ -2,8 +2,8 @@
 /**
  * PayNow 建單文件把 Receiver_Email 列為必填（沒有「可填空字串」的註記），WC 版一律帶訂單 Email。
  * YS CART 訪客 Email 可以是選填，訂單沒有 Email 時改帶核心「商店資訊」的商店 Email（設定鍵 shop_email，核心設定頁有寫入點）；
- * 順序是 訂單 Email → shop_email → 空字串，不讀從來沒有寫入點的 shipping_paynow_sender_email，也不自己編。
- * Sender_Email 照舊；其他欄位與 PassCode 不變。
+ * 收件人順序是 訂單 Email → shop_email → 空字串，不借用寄件人設定，也不自己編。
+ * 寄件人 Email 的新順序另由 v130 驗證；其他欄位與 PassCode 不變。
  * 離線執行，所有值都是合成值。用法：php tests/regression/v128_paynow_receiver_email_fallback.php [外掛根目錄]
  */
 declare(strict_types=1);
@@ -21,7 +21,7 @@ namespace YangSheep\YSCartPaynow\Shipping\Paynow {
 namespace YangSheep\Ecommerce\Models { class YSOrder { public static array $orders = []; public static function find( int $id ): ?object { return isset( self::$orders[ $id ] ) ? (object) self::$orders[ $id ] : null; } } }
 namespace YangSheep\Ecommerce\Utils { class YSLogger { public static array $events = []; public static function __callStatic( $n, $a ) { self::$events[] = [ $n, $a ]; } } }
 namespace YangSheep\Ecommerce {
-	// 只放核心真的有寫入點的設定：shop_email（核心設定頁「商店資訊」）。add-on 的 shipping_paynow_sender_email 沒有任何寫入點，這裡也不提供。
+	// 預設只填核心商店資訊，驗證寄件人與收件人的獨立退路。
 	class YSEcommerce { public static array $settings = [ 'shop_email' => 'shop@example.invalid' ]; public static function get_instance() { return new self(); } public function get_setting( $k, $d = '' ) { return self::$settings[ $k ] ?? $d; } }
 }
 
@@ -62,18 +62,18 @@ namespace {
 
 	[ $r, $p ] = create_with( 'buyer@example.invalid' );
 	check( 'order email present: Receiver_Email is the order email', ( $r['success'] ?? false ) && 'buyer@example.invalid' === ( $p['Receiver_Email'] ?? null ) );
-	check( 'order email present: Sender_Email unchanged (no sender email source, stays empty)', '' === ( $p['Sender_Email'] ?? null ) );
+	check( 'order email present: Sender_Email falls back to shop_email', 'shop@example.invalid' === ( $p['Sender_Email'] ?? null ) );
 	$with_email = $p;
 
 	[ $r, $p ] = create_with( '' );
 	check( 'order without email: Receiver_Email falls back to the core shop_email setting', ( $r['success'] ?? false ) && 'shop@example.invalid' === ( $p['Receiver_Email'] ?? null ) );
-	check( 'order without email: Sender_Email unchanged', '' === ( $p['Sender_Email'] ?? null ) );
+	check( 'order without email: Sender_Email also uses shop_email', 'shop@example.invalid' === ( $p['Sender_Email'] ?? null ) );
 	$diff = array_keys( array_diff_assoc( $p, $with_email ) );
 	check( 'order without email: only Receiver_Email differs from the order-email request', [ 'Receiver_Email' ] === $diff );
 	check( 'order without email: PassCode and amount unchanged', ( $p['PassCode'] ?? '' ) === P::pass_code( 'synthetic-merchant-77', 'YSLABCDEF0123456789A', '150', 'Syn14apicode!x' ) && '150' === ( $p['TotalAmount'] ?? null ) );
 	check( 'order without email: field list and order unchanged', array_keys( $p ) === array_keys( $with_email ) );
 
-	// 舊退路讀的 shipping_paynow_sender_email 沒有寫入點；就算它有值，也不能拿來當 Receiver_Email 的退路。
+	// 寄件人設定不能拿來當 Receiver_Email 的退路。
 	E::$settings['shipping_paynow_sender_email'] = 'never-written@example.invalid';
 	[ $r, $p ] = create_with( '' );
 	check( 'fallback reads shop_email, not the never-written sender email setting', 'shop@example.invalid' === ( $p['Receiver_Email'] ?? null ) );
@@ -86,8 +86,10 @@ namespace {
 	check( 'passed email wins over model and shop_email', 'passed@example.invalid' === ( $p['Receiver_Email'] ?? null ) );
 
 	E::$settings['shop_email'] = '';
+	E::$settings['shipping_paynow_sender_email'] = 'sender-only@example.invalid';
 	[ $r, $p ] = create_with( '' );
 	check( 'no order email and no shop_email: stays empty, nothing invented', '' === ( $p['Receiver_Email'] ?? null ) && ( $r['success'] ?? false ) );
+	unset( E::$settings['shipping_paynow_sender_email'] );
 	E::$settings['shop_email'] = '  <b>shop2@example.invalid</b> ';
 	[ $r, $p ] = create_with( '' );
 	check( 'shop_email is sanitized like other text fields', 'shop2@example.invalid' === ( $p['Receiver_Email'] ?? null ) );

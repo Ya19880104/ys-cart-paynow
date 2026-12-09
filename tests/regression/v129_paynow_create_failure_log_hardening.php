@@ -8,7 +8,7 @@
  * - request() 一進來就清掉上一筆回應暫存，沒送出的請求不能寫出上一筆的摘要。
  * 外洩判定先把記錄裡任何層數的 \uXXXX（大小寫十六進位都收）還原再比對，並要求遮罩後不得殘留 \u 加 4 碼十六進位；
  * 另有大寫十六進位（.NET 會輸出這種）的輸入，只還原一種大小寫的實作會被抓到。
- * 回傳值、判定與請求次數都不變。離線執行，所有值都是合成值。
+ * Status F 會顯示去機密的原因，請求次數不變。離線執行，所有值都是合成值。
  * 用法：php tests/regression/v129_paynow_create_failure_log_hardening.php [外掛根目錄]
  */
 declare(strict_types=1);
@@ -113,7 +113,7 @@ namespace {
 	if ( [] !== $found ) { echo 'DIAG leaked ' . count( $found ) . ' personal value(s)' . PHP_EOL; }
 	check( 'unicode-escaped personal echo: no personal data in raw or \\u form', 1 === count( $ev ) && [] === $found );
 	check( 'unicode-escaped personal echo: message still readable', str_contains( (string) ( ctx_of( $ev )['paynow_error_msg'] ?? '' ), 'invalid' ) );
-	check( 'unicode-escaped personal echo: return value unchanged and sent once', $r === [ 'success' => false, 'message' => MSG_UNCONFIRMED ] && 1 === $n );
+	check( 'unicode-escaped personal echo: redacted merchant message and sent once', false === $r['success'] && str_starts_with( $r['message'], '建立失敗：PayNow 回覆：invalid ' ) && [] === leaks( [ $r['message'] ], $personal ) && 1 === $n );
 	check( 'unicode-escaped personal echo: no \\u escape left after redaction', 1 === count( $ev ) && 0 === residual_escapes( strings_of( $ev ) ) );
 
 	// 1U. 同樣的個資回顯，但 \u 後面的十六進位是大寫（.NET 風格）。

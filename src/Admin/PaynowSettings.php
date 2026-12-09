@@ -44,9 +44,24 @@ final class PaynowSettings {
 			$ec->update_setting( $key, sanitize_text_field( wp_unslash( $_POST[ $key ] ?? '' ) ) );
 		}
 		self::save_apicode( trim( (string) wp_unslash( $_POST['shipping_paynow_apicode'] ?? '' ) ) );
+		$sender_email_kept = ! self::save_sender_email( $_POST['shipping_paynow_sender_email'] ?? '' );
 		$weight_kept = isset( $_POST['shipping_paynow_tcat_weight'] ) && ! self::save_tcat_weight( sanitize_text_field( wp_unslash( $_POST['shipping_paynow_tcat_weight'] ) ) );
-		wp_safe_redirect( admin_url( 'admin.php?page=ys-provider-paynow&updated=1' . ( $weight_kept ? '&tcat_weight_kept=1' : '' ) ) );
+		wp_safe_redirect( admin_url( 'admin.php?page=ys-provider-paynow&updated=1' . ( $weight_kept ? '&tcat_weight_kept=1' : '' ) . ( $sender_email_kept ? '&sender_email_kept=1' : '' ) ) );
 		exit;
+	}
+
+	/** 留空可改用商店電子郵件；格式錯誤時保留原值並提示。 */
+	private static function save_sender_email( $value ): bool {
+		if ( ! is_string( $value ) ) { return false; }
+		$value = trim( wp_unslash( $value ) );
+		if ( '' === $value ) {
+			YSEcommerce::get_instance()->update_setting( 'shipping_paynow_sender_email', '' );
+			return true;
+		}
+		$email = sanitize_email( $value );
+		if ( '' === $email || ! is_email( $email ) ) { return false; }
+		YSEcommerce::get_instance()->update_setting( 'shipping_paynow_sender_email', $email );
+		return true;
 	}
 
 	private static function save_apicode( #[\SensitiveParameter] string $apicode ): void {
@@ -91,6 +106,9 @@ final class PaynowSettings {
 		if ( isset( $_GET['tcat_weight_kept'] ) ) {
 			YSAdminNoticePartial::render( [ 'text' => __( '黑貓預設包裹重量需在 20 公斤以內、最多 5 個字元，這次沒有變更，沿用原本的值。', 'ys-cart-paynow' ), 'tone' => 'warning', 'dashicon' => 'warning', 'attrs' => [ 'role' => 'status' ] ] );
 		}
+		if ( isset( $_GET['sender_email_kept'] ) ) {
+			YSAdminNoticePartial::render( [ 'text' => __( '寄件人電子郵件格式不正確，這次沒有變更，請確認後再儲存。', 'ys-cart-paynow' ), 'tone' => 'warning', 'dashicon' => 'warning', 'attrs' => [ 'role' => 'status' ] ] );
+		}
 		if ( '' !== $missing_notice ) { self::render_missing_notice( $missing_notice ); }
 		if ( ! $enabled ) {
 			YSAdminNoticePartial::render( [ 'text' => __( 'PayNow 物流供應商尚未啟用；請至供應商管理啟用，再到物流設定開啟需要的通道。', 'ys-cart-paynow' ), 'tone' => 'warning', 'dashicon' => 'warning' ] );
@@ -122,9 +140,9 @@ final class PaynowSettings {
 				YSAdminSurfacePartial::close();
 				YSAdminSurfacePartial::open( [ 'title' => __( '寄件人資料', 'ys-cart-paynow' ) ] );
 				YSAdminLayoutPartial::stack_open();
-				foreach ( [ 'name' => __( '寄件人姓名', 'ys-cart-paynow' ), 'phone' => __( '寄件人電話', 'ys-cart-paynow' ), 'zipcode' => __( '寄件郵遞區號', 'ys-cart-paynow' ), 'address' => __( '寄件地址', 'ys-cart-paynow' ) ] as $field => $label ) {
+				foreach ( [ 'name' => __( '寄件人姓名', 'ys-cart-paynow' ), 'phone' => __( '寄件人電話', 'ys-cart-paynow' ), 'email' => __( '寄件人電子郵件', 'ys-cart-paynow' ), 'zipcode' => __( '寄件郵遞區號', 'ys-cart-paynow' ), 'address' => __( '寄件地址', 'ys-cart-paynow' ) ] as $field => $label ) {
 					$key = 'shipping_paynow_sender_' . $field;
-					self::render_input( $key, $label, (string) $ec->get_setting( $key, '' ) );
+					self::render_input( $key, $label, (string) $ec->get_setting( $key, '' ), 'email' === $field ? __( '留空時使用商店資訊的電子郵件；兩者皆未填寫時無法建立物流單。', 'ys-cart-paynow' ) : '', 'email' === $field ? 'email' : 'text' );
 				}
 				YSAdminLayoutPartial::stack_close();
 				YSAdminSurfacePartial::close();

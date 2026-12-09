@@ -55,6 +55,7 @@ $iterator = new RecursiveIteratorIterator(
     RecursiveIteratorIterator::SELF_FIRST
 );
 
+$entries = [];
 foreach ($iterator as $file) {
     $path = $file->getPathname();
     $relative = str_replace('\\', '/', substr($path, strlen($root) + 1));
@@ -76,12 +77,21 @@ foreach ($iterator as $file) {
         continue;
     }
 
-    if ($file->isDir()) {
-        $zip->addEmptyDir($slug . '/' . $relative);
-        continue;
-    }
+    $entries[$relative . ($file->isDir() ? '/' : '')] = [$path, $file->isDir()];
+}
 
-    $zip->addFile($path, $slug . '/' . $relative);
+// 固定順序、時間、權限與壓縮方式，同一份提交可重建相同位元組的安裝包。
+ksort($entries, SORT_STRING);
+foreach ($entries as $relative => [$path, $isDir]) {
+    $name = $slug . '/' . $relative;
+    if ($isDir) {
+        $zip->addEmptyDir(rtrim($name, '/'));
+    } else {
+        $zip->addFromString($name, (string) file_get_contents($path));
+        $zip->setCompressionName($name, ZipArchive::CM_DEFLATE, 9);
+    }
+    $zip->setMtimeName($name, 946684800);
+    $zip->setExternalAttributesName($name, ZipArchive::OPSYS_UNIX, ($isDir ? 040755 : 0100644) << 16);
 }
 
 $zip->close();

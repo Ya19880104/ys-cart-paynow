@@ -2,7 +2,7 @@
 /**
  * 建立物流單沒有確認成功時，外掛記錄要寫下 PayNow 回應摘要（HTTP 狀態碼、Content-Type、Status、錯誤代碼與訊息），
  * 但不寫 API 密碼、JsonOrder 密文、PassCode、完整會員帳號（只留末 2 碼）與收件人、寄件人個資。
- * 回傳值、判定與請求次數都不變：只送一次、不重送、未確認不當成功。離線執行，所有值都是合成值。
+ * Status F 會顯示去機密的原因；只送一次、不重送、未確認不當成功。離線執行，所有值都是合成值。
  * 用法：php tests/regression/v127_paynow_create_failure_log.php [外掛根目錄]
  */
 declare(strict_types=1);
@@ -91,7 +91,7 @@ namespace {
 	// 1. Status=F：記下狀態、錯誤代碼、去機密的錯誤訊息。
 	$body = json_encode( [ 'Status' => 'F', 'ErrorCode' => 'E01', 'ErrorMsg' => '驗證失敗 apicode=' . APICODE . ' 帳號 ' . ACCOUNT . ' 收件人 合成收件人甲 0912345678 rcv@example.invalid', 'ReturnMsg' => '<b>請洽客服</b>' ], JSON_UNESCAPED_UNICODE );
 	[ $r, $n, $ev ] = run_create( resp( $body ), $input );
-	check( 'status F: return value unchanged', $r === [ 'success' => false, 'message' => MSG_UNCONFIRMED ] );
+	check( 'status F: merchant sees redacted reason', false === $r['success'] && str_starts_with( $r['message'], '建立失敗：PayNow 回覆：驗證失敗' ) && no_secrets( $r['message'] ) );
 	check( 'status F: sent exactly once, no resend', 1 === $n );
 	one_error_event( 'status F', $ev );
 	$ctx = ctx_of( $ev );
@@ -135,7 +135,7 @@ namespace {
 	$blob = (string) json_encode( $ev, JSON_UNESCAPED_UNICODE );
 	$pc = P::pass_code( ACCOUNT, ORDER_NO, '150', APICODE );
 	check( 'echo: ciphertext, url-encoded ciphertext and PassCode never logged', '' !== $cipher && no_secrets( $blob, [ $cipher, rawurlencode( $cipher ), substr( $cipher, 0, 32 ), $pc, strtolower( $pc ) ] ) );
-	check( 'echo: still unconfirmed and sent once', $r === [ 'success' => false, 'message' => MSG_UNCONFIRMED ] && 1 === $n );
+	check( 'echo: rejected once with redacted reason', false === $r['success'] && str_starts_with( $r['message'], '建立失敗：PayNow 回覆：bad ' ) && no_secrets( $r['message'], [ $cipher, P::pass_code( ACCOUNT, ORDER_NO, '150', APICODE ) ] ) && 1 === $n );
 	// 5b. HTML 回顯被 urlencode（+ / = 變 %2B %2F %3D）或 JSON 跳脫（\/）切開的密文：片段也不能留下。
 	$echo_html = function ( $u, $a ) { $c = (string) $a['body']['JsonOrder']; return resp( '<html><body>v=' . urlencode( $c ) . ' j=' . str_replace( '/', '\\/', $c ) . '</body></html>', 200, 'text/html' ); };
 	[ $r, $n, $ev, $cipher ] = run_create( $echo_html, $input );
@@ -185,7 +185,7 @@ namespace {
 	L::$throw = true;
 	try { [ $r, $n ] = run_create( resp( '{"Status":"F","ErrorMsg":"x"}' ), $input ); $threw = false; } catch ( \Throwable $e ) { $threw = true; }
 	L::$throw = false;
-	check( 'logger failure: create still returns the same unconfirmed result', ! $threw && $r === [ 'success' => false, 'message' => MSG_UNCONFIRMED ] && 1 === $n );
+	check( 'logger failure: create still returns the provider rejection', ! $threw && $r === [ 'success' => false, 'message' => '建立失敗：PayNow 回覆：x' ] && 1 === $n );
 
 	// 12. 沒送出（商店設定不完整）就不寫 PayNow 回應記錄。
 	$s = new S(); $s->account = '';

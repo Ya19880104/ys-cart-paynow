@@ -20,6 +20,8 @@ namespace {
 	function esc_url($s): string { return esc_attr($s); }
 	function wp_unslash($s) { return is_array($s) ? array_map('wp_unslash', $s) : stripslashes((string) $s); }
 	function sanitize_text_field($s): string { return trim(strip_tags((string) $s)); }
+	function sanitize_email($s): string { return (string) filter_var($s, FILTER_SANITIZE_EMAIL); }
+	function is_email($s) { return filter_var($s, FILTER_VALIDATE_EMAIL); }
 	function wp_die($s, $title = '', $args = []): void { throw new \RuntimeException('denied'); }
 	function check_admin_referer($action): void { ++$GLOBALS['pn_nonce']; if ($GLOBALS['pn_nonce_bad'] ?? false) { throw new \RuntimeException('nonce'); } }
 	function wp_nonce_field($action, $name = '_wpnonce'): void { echo '<input type="hidden" name="' . esc_attr($name) . '" value="synthetic-nonce">'; }
@@ -96,7 +98,7 @@ namespace YangSheep\Ecommerce\Admin\Partials {
 	final class YSAdminFormPartial { public static function render(array $a): void { echo '<form id="' . \esc_attr($a['id'] ?? '') . '" data-central="form" method="post" action="' . \esc_attr($a['action'] ?? '') . '">'; foreach (($a['hidden'] ?? []) as $k => $v) { echo '<input type="hidden" name="' . \esc_attr($k) . '" value="' . \esc_attr($v) . '">'; } ($a['body'])(); echo '</form>'; } }
 }
 namespace {
-	$root = dirname(__DIR__, 2);
+	$root = $argv[1] ?? dirname(__DIR__, 2);
 	require $root . '/src/Admin/PaynowSettings.php';
 	$pass = 0; $failed = [];
 	function pn_check(string $label, bool $ok): void { global $pass, $failed; if ($ok) { ++$pass; echo '[PASS] ' . $label . "\n"; } else { $failed[] = $label; echo '[FAIL] ' . $label . "\n"; } }
@@ -169,6 +171,21 @@ namespace {
 	try { \YangSheep\YSCartPaynow\Admin\PaynowSettings::handle_save(); } catch (\RuntimeException $e) {}
 	pn_check('blank TCAT parcel weight returns to reference default', ($GLOBALS['pn_settings']['shipping_paynow_tcat_weight'] ?? null) === '');
 	unset($_POST['shipping_paynow_tcat_weight']);
+	$_POST['shipping_paynow_sender_email'] = '  sen\ der+shop@example.invalid  ';
+	try { \YangSheep\YSCartPaynow\Admin\PaynowSettings::handle_save(); } catch (\RuntimeException $e) {}
+	pn_check('sender email is sanitized and saved under the correct key', ($GLOBALS['pn_settings']['shipping_paynow_sender_email'] ?? null) === 'sender+shop@example.invalid');
+	$email_html = pn_render();
+	pn_check('sender email reads saved value through the central email field in sender section', preg_match('/寄件人資料.*?data-central="field".*?<label[^>]*>寄件人電子郵件<\/label>.*?<input[^>]*type="email"[^>]*name="shipping_paynow_sender_email"[^>]*value="sender\+shop@example.invalid"/s', $email_html) === 1);
+	foreach (['broken-address', ['bad@example.invalid']] as $bad_email) {
+		$_POST['shipping_paynow_sender_email'] = $bad_email;
+		try { \YangSheep\YSCartPaynow\Admin\PaynowSettings::handle_save(); } catch (\RuntimeException $e) {}
+		pn_check('invalid or array sender email preserves saved value and warns', ($GLOBALS['pn_settings']['shipping_paynow_sender_email'] ?? null) === 'sender+shop@example.invalid' && str_contains($GLOBALS['pn_redirect'] ?? '', 'sender_email_kept=1'));
+	}
+	$_GET['sender_email_kept'] = '1'; $email_html = pn_render(); unset($_GET['sender_email_kept']);
+	pn_check('invalid sender email displays central validation warning', str_contains($email_html, '寄件人電子郵件格式不正確') && str_contains($email_html, 'data-central="notice"'));
+	$_POST['shipping_paynow_sender_email'] = '';
+	try { \YangSheep\YSCartPaynow\Admin\PaynowSettings::handle_save(); } catch (\RuntimeException $e) {}
+	pn_check('blank sender email is saved empty to permit shop fallback', ($GLOBALS['pn_settings']['shipping_paynow_sender_email'] ?? null) === '' && !str_contains($GLOBALS['pn_redirect'] ?? '', 'sender_email_kept'));
 	$before = $GLOBALS['pn_settings']; $GLOBALS['pn_nonce_bad'] = true; $_POST['shipping_paynow_user_account'] = 'changed';
 	try { \YangSheep\YSCartPaynow\Admin\PaynowSettings::handle_save(); } catch (\RuntimeException $e) {}
 	pn_check('invalid nonce causes zero setting writes', $before === $GLOBALS['pn_settings']); $GLOBALS['pn_nonce_bad'] = false;

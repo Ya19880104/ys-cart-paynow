@@ -8,7 +8,7 @@ use YangSheep\Ecommerce\Models\YSOrder;
 use YangSheep\Ecommerce\Utils\YSLogger;
 use YangSheep\Ecommerce\YSEcommerce;
 
-/** PayNow 物流的建單、查詢、取消與列印；不寫訂單／標籤狀態。 */
+/** PayNow 物流的建單、查詢、取消與列印；拒絕時寫訂單歷程，不改訂單／標籤狀態。 */
 class YSPaynowShippingRequester {
 	private const PRINT_PATHS = [
 		'01' => '/api/Order711', '03' => '/api/OrderFamiC2C', '05' => '/api/OrderHiLife',
@@ -37,6 +37,8 @@ class YSPaynowShippingRequester {
 		if ( null === $description || ! function_exists( 'mb_substr' ) ) { return self::failure( __( '物流商品描述無法編碼。', 'ys-cart-paynow' ) ); }
 		// PayNow 建單文件 Receiver_Email 是必填；訪客訂單可以沒有 Email，這時改帶核心「商店資訊」的商店 Email（shop_email），兩個都沒有才送空字串。
 		$sender_email = self::text( $order_data['sender_email'] ?? '' );
+		if ( '' === $sender_email ) { $sender_email = self::shop_email(); }
+		if ( '' === $sender_email ) { return self::failure( __( '請先在 PayNow 物流設定填寫寄件人電子郵件。', 'ys-cart-paynow' ) ); }
 		$receiver_email = self::text( $order_data['receiver_email'] ?? '' );
 		if ( '' === $receiver_email ) { $receiver_email = self::shop_email(); }
 		$params = [
@@ -74,11 +76,17 @@ class YSPaynowShippingRequester {
 		$encrypted = YSPaynowProtocol::encrypt_order( $params );
 		if ( '' === $encrypted ) { return self::failure( __( '物流請求加密失敗。', 'ys-cart-paynow' ) ); }
 		$response = $this->request( '/api/Orderapi/Add_Order', 'POST', [ 'JsonOrder' => $encrypted ] );
-		// 下面幾個失敗只多寫一筆去機密的回應摘要；回傳值、判定與「不重送」都照舊。
+		// 建單只送一次；失敗寫去機密摘要，明確拒絕時也讓店家看到原因。
 		if ( ! $response['success'] ) { $this->log_create_failure( isset( $this->last_http['transport_error'] ) ? 'transport_error' : 'http_status', null, $order_data, $params, $encrypted ); return $response; }
 		$data = json_decode( $response['body'], true );
 		if ( ! is_array( $data ) || 'F' === ( $data['Status'] ?? null ) || '' === self::text( $data['LogisticNumber'] ?? '' ) ) {
 			$this->log_create_failure( ! is_array( $data ) ? 'non_json' : ( 'F' === ( $data['Status'] ?? null ) ? 'status_f' : 'missing_logistic_number' ), is_array( $data ) ? $data : null, $order_data, $params, $encrypted );
+			if ( is_array( $data ) && 'F' === ( $data['Status'] ?? null ) ) {
+				$reason = self::diagnostic_text( is_scalar( $data['ErrorMsg'] ?? null ) ? (string) $data['ErrorMsg'] : '', self::diagnostic_secrets( $params, $encrypted ), $account, 100, $encrypted );
+				if ( '' === $reason ) { $reason = __( '未提供失敗原因。', 'ys-cart-paynow' ); }
+				self::record_create_rejection( (int) ( $order_data['order_id'] ?? 0 ), $reason );
+				return self::failure( sprintf( __( '建立失敗：PayNow 回覆：%s', 'ys-cart-paynow' ), $reason ) );
+			}
 			return self::failure( __( 'PayNow 未確認物流單建立成功。', 'ys-cart-paynow' ) );
 		}
 		if ( isset( $data['OrderNo'] ) && self::text( $data['OrderNo'] ) !== $order_no ) { $this->log_create_failure( 'order_no_mismatch', $data, $order_data, $params, $encrypted ); return self::failure( __( '物流回覆的訂單編號不符。', 'ys-cart-paynow' ) ); }
@@ -175,6 +183,27 @@ class YSPaynowShippingRequester {
 		return [ 'success' => true, 'body' => wp_remote_retrieve_body( $response ) ];
 	}
 
+	/** 只記已去機密的拒絕原因；歷程寫入失敗也不重送請求。 */
+	private static function record_create_rejection( int $order_id, string $reason ): void {
+		try {
+			if ( $order_id > 0 && class_exists( '\\YangSheep\\Ecommerce\\Admin\\YSOrderAdmin' ) ) {
+				\YangSheep\Ecommerce\Admin\YSOrderAdmin::log_order_event( $order_id, 'shipping_failed', [ 'message' => sprintf( __( '建立物流單失敗：%s', 'ys-cart-paynow' ), $reason ) ] );
+			}
+		} catch ( \Throwable $e ) { unset( $e ); }
+	}
+
+	/** 回應摘要、店家訊息與訂單歷程共用的遮罩值。 */
+	private static function diagnostic_secrets( #[\SensitiveParameter] array $params, #[\SensitiveParameter] string $encrypted ): array {
+		$secrets = [ $encrypted, rawurlencode( $encrypted ), urlencode( $encrypted ) ];
+		foreach ( [ 'apicode', 'PassCode', 'Receiver_Name', 'Receiver_Phone', 'Receiver_Email', 'Receiver_address', 'Sender_Name', 'Sender_Phone', 'Sender_Email', 'Sender_address' ] as $field ) {
+			if ( is_scalar( $params[ $field ] ?? null ) ) { $secrets[] = (string) $params[ $field ]; }
+		}
+		foreach ( [ 'Receiver_address', 'Sender_address' ] as $field ) {
+			if ( is_scalar( $params[ $field ] ?? null ) ) { $secrets[] = self::without_postcode( (string) $params[ $field ] ); }
+		}
+		return $secrets;
+	}
+
 	/**
 	 * 建單送出後沒確認成功時，寫一筆回應摘要到外掛記錄（channel paynow_shipping）。
 	 * 不寫 API 密碼、JsonOrder 密文、PassCode、完整會員帳號（只留末 2 碼）與收件人、寄件人資料；
@@ -184,14 +213,7 @@ class YSPaynowShippingRequester {
 		try {
 			if ( [] === $this->last_http || ! class_exists( YSLogger::class ) ) { return; }
 			$account = is_string( $params['user_account'] ?? null ) ? $params['user_account'] : '';
-			$secrets = [ $encrypted, rawurlencode( $encrypted ), urlencode( $encrypted ) ];
-			foreach ( [ 'apicode', 'PassCode', 'Receiver_Name', 'Receiver_Phone', 'Receiver_Email', 'Receiver_address', 'Sender_Name', 'Sender_Phone', 'Sender_Email', 'Sender_address' ] as $field ) {
-				if ( is_scalar( $params[ $field ] ?? null ) ) { $secrets[] = (string) $params[ $field ]; }
-			}
-			// 地址前面接了郵遞區號；回應只回顯地址本身時也要遮。
-			foreach ( [ 'Receiver_address', 'Sender_address' ] as $field ) {
-				if ( is_scalar( $params[ $field ] ?? null ) ) { $secrets[] = self::without_postcode( (string) $params[ $field ] ); }
-			}
+			$secrets = self::diagnostic_secrets( $params, $encrypted );
 			$empty = [];
 			foreach ( $params as $field => $value ) { if ( is_string( $field ) && '' === $value ) { $empty[] = $field; } }
 			$context = [
@@ -233,7 +255,7 @@ class YSPaynowShippingRequester {
 		$text = function_exists( 'mb_scrub' ) ? mb_scrub( $text, 'UTF-8' ) : (string) preg_replace( '/[^\x09\x0A\x0D\x20-\x7E]/', '?', $text );
 		$text = (string) preg_replace( '#<(script|style)\b[^>]*>.*?</\1\s*>#is', ' ', $text );
 		$text = html_entity_decode( strip_tags( $text ), ENT_QUOTES | ENT_HTML5, 'UTF-8' );
-		$text = (string) preg_replace( '/[\x00-\x1F\x7F]+/u', ' ', $text );
+		$text = (string) preg_replace( '/[\p{Cc}\p{Cf}]+/u', ' ', $text );
 		usort( $secrets, static fn( $a, $b ) => strlen( (string) $b ) <=> strlen( (string) $a ) );
 		foreach ( $secrets as $secret ) {
 			$secret = (string) $secret;
@@ -312,7 +334,8 @@ class YSPaynowShippingRequester {
 				if ( ! array_key_exists( 'receiver_store_address', $data ) && ! array_key_exists( 'receiver_address', $data ) ) { $data['receiver_store_address'] = $order->cvs_store_addr ?? ''; }
 			}
 		}
-		if ( ! array_key_exists( 'sender_email', $data ) && class_exists( YSEcommerce::class ) ) { $data['sender_email'] = YSEcommerce::get_instance()->get_setting( 'shipping_paynow_sender_email', '' ); }
+		// 寄件人 Email 由商店設定決定，不接受個別訂單覆寫。
+		$data['sender_email'] = class_exists( YSEcommerce::class ) ? YSEcommerce::get_instance()->get_setting( 'shipping_paynow_sender_email', '' ) : '';
 		return $data;
 	}
 	private static function without_secrets( array $data, #[\SensitiveParameter] string $api ): array {

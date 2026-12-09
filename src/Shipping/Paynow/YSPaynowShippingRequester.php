@@ -100,7 +100,7 @@ class YSPaynowShippingRequester {
 			}
 			return self::failure( __( 'PayNow 未確認物流單建立成功。', 'ys-cart-paynow' ) );
 		}
-		if ( isset( $data['OrderNo'] ) && self::text( $data['OrderNo'] ) !== $order_no ) { $this->log_create_failure( 'order_no_mismatch', $data, $order_data, $params, $encrypted ); return self::failure( __( '物流回覆的訂單編號不符。', 'ys-cart-paynow' ) ); }
+		if ( self::order_no_mismatch( $data, $order_no ) ) { $this->log_create_failure( 'order_no_mismatch', $data, $order_data, $params, $encrypted ); return self::failure( __( '物流回覆的訂單編號不符。', 'ys-cart-paynow' ) ); }
 		$data = self::without_secrets( $data, $api );
 		$data['OrderNo'] = $order_no;
 		$data['TotalAmount'] = $amount;
@@ -210,6 +210,19 @@ class YSPaynowShippingRequester {
 			if ( 'orderno' === $name && ! self::is_blank( $value ) && ( ! is_scalar( $value ) || trim( (string) $value ) !== $order_no ) ) { return false; }
 		}
 		return true;
+	}
+
+	/**
+	 * 成功回覆帶回的商家訂單編號和這次送出的不同（核對不過就不算成功，維持結果未知）。
+	 *
+	 * PayNow 宅配文件 1.9 的 Add_Order 回傳範例與實際回覆，鍵都是小寫 orderno，所以鍵名不分大小寫；
+	 * 每個帶值的編號鍵都要等於這次送出的編號。值是 null 當成沒帶、不核對（同舊版 isset）；空字串、陣列都算不符。
+	 */
+	private static function order_no_mismatch( array $data, string $order_no ): bool {
+		foreach ( $data as $key => $value ) {
+			if ( is_string( $key ) && 'orderno' === strtolower( $key ) && null !== $value && self::text( $value ) !== $order_no ) { return true; }
+		}
+		return false;
 	}
 
 	/** 沒有值：null 或只有空白的字串。0、false、陣列都不算沒有值。 */

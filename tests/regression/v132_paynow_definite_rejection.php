@@ -78,7 +78,7 @@ namespace {
 	}
 	/** 跑一次建單：回傳 [結果, 送出次數, 訂單紀錄]。 */
 	function create( $response ): array {
-		$GLOBALS['calls'] = []; $GLOBALS['response'] = $response; A::$events = [];
+		$GLOBALS['calls'] = []; $GLOBALS['response'] = $response; A::$events = []; \YangSheep\Ecommerce\Utils\YSLogger::$events = [];
 		$input = [ 'order_id' => 6, 'merchant_trade_no' => ORDER_NO, 'product_amount' => 360, 'product_name' => '合成商品',
 			'sender_name' => '合成寄件人', 'sender_phone' => '0987654321', 'sender_address' => '合成地址', 'sender_zipcode' => '100',
 			'receiver_email' => 'buyer@example.invalid', 'receiver_store_id' => 'S001', 'payment_method' => 'ys_ec_cod', 'collection_mode' => 'collect' ];
@@ -158,6 +158,48 @@ namespace {
 	// ── 3. 成功路徑不受影響 ──
 	[ $r, $n ] = create( resp( [ 'Status' => 'S', 'LogisticNumber' => 'LN42', 'orderno' => ORDER_NO, 'paymentno' => 'P42', 'validationno' => 'V42' ] ) );
 	check( 'success still returns the created label and no rejection outcome', true === ( $r['success'] ?? null ) && 'LN42' === ( $r['provider_trade_no'] ?? null ) && PROVIDER_FAILED !== ( $r['outcome'] ?? null ) && 1 === $n );
+
+	// ── 3b. 成功回覆的訂單編號：鍵名不分大小寫都核對，不符就不算成功（結果未知） ──
+	// 形狀照 PayNow 宅配文件 1.9 第 10 頁 Add_Order「回傳範例」：鍵是小寫 orderno。
+	/** PayNow 文件的成功回覆形狀，訂單編號換成這次送出的編號。 */
+	function doc_s( array $override = [] ): array {
+		return array_replace( [ 'Status' => 'S', 'LogisticNumber' => 'ABCD123456', 'LogisticService' => '黑貓宅急便', 'LogisticServiceID' => '06', 'paymentno' => '12345678', 'ReturnMsg' => '', 'orderno' => ORDER_NO, 'ErrorMsg' => '' ], $override );
+	}
+	/** 最後一筆建單失敗日誌記下的原因代碼。 */
+	function log_reason(): ?string {
+		$last = end( \YangSheep\Ecommerce\Utils\YSLogger::$events );
+		return is_array( $last ) ? ( $last[1][2]['reason'] ?? null ) : null;
+	}
+	function created_ok( array $r ): bool { return true === ( $r['success'] ?? null ) && 'ABCD123456' === ( $r['provider_trade_no'] ?? null ) && ORDER_NO === ( $r['merchant_trade_no'] ?? null ); }
+	function order_no_blocked( array $r ): bool { return false === ( $r['success'] ?? null ) && ! array_key_exists( 'outcome', $r ) && '物流回覆的訂單編號不符。' === ( $r['message'] ?? null ) && 'order_no_mismatch' === log_reason(); }
+
+	[ $r, $n ] = create( resp( doc_s() ) );
+	check( 'documented success with lowercase orderno equal to the sent number is created', created_ok( $r ) && 1 === $n && null === log_reason() );
+	[ $r ] = create( resp( doc_s( [ 'orderno' => ' ' . ORDER_NO . ' ' ] ) ) );
+	check( 'lowercase orderno with surrounding spaces still equals the sent number', created_ok( $r ) );
+	[ $r ] = create( resp( array_diff_key( doc_s( [ 'OrderNo' => ORDER_NO ] ), [ 'orderno' => 1 ] ) ) );
+	check( 'uppercase OrderNo equal to the sent number is created', created_ok( $r ) );
+	[ $r ] = create( resp( array_diff_key( doc_s(), [ 'orderno' => 1 ] ) ) );
+	check( 'success without any order number field is still created (unchanged)', created_ok( $r ) );
+	[ $r ] = create( resp( doc_s( [ 'orderno' => null ] ) ) );
+	check( 'null orderno counts as not returned and is still created (unchanged)', created_ok( $r ) );
+	[ $r ] = create( resp( doc_s( [ 'OrderNo' => ORDER_NO ] ) ) );
+	check( 'both OrderNo and orderno equal to the sent number is created', created_ok( $r ) );
+
+	[ $r, $n ] = create( resp( doc_s( [ 'orderno' => 'YSLOTHER000000000000' ] ) ) );
+	check( 'lowercase orderno of another order is blocked as indeterminate (no outcome)', order_no_blocked( $r ) && 1 === $n );
+	[ $r ] = create( resp( array_diff_key( doc_s( [ 'OrderNo' => 'YSLOTHER000000000000' ] ), [ 'orderno' => 1 ] ) ) );
+	check( 'uppercase OrderNo of another order is blocked as indeterminate (unchanged)', order_no_blocked( $r ) );
+	[ $r ] = create( resp( array_diff_key( doc_s( [ 'ORDERNO' => 'YSLOTHER000000000000' ] ), [ 'orderno' => 1 ] ) ) );
+	check( 'any-case ORDERNO of another order is blocked as indeterminate', order_no_blocked( $r ) );
+	[ $r ] = create( resp( doc_s( [ 'OrderNo' => ORDER_NO, 'orderno' => 'YSLOTHER000000000000' ] ) ) );
+	check( 'matching OrderNo does not hide a different lowercase orderno', order_no_blocked( $r ) );
+	[ $r ] = create( resp( [ 'Status' => 'S', 'LogisticNumber' => 'ABCD123456', 'OrderNo' => ORDER_NO, 'orderno' => 'YSLOTHER000000000000' ] ) );
+	check( 'matching OrderNo listed first does not hide a later different orderno', order_no_blocked( $r ) );
+	[ $r ] = create( resp( doc_s( [ 'orderno' => '' ] ) ) );
+	check( 'empty lowercase orderno does not equal the sent number and is blocked', order_no_blocked( $r ) );
+	[ $r ] = create( resp( doc_s( [ 'orderno' => [ ORDER_NO ] ] ) ) );
+	check( 'array lowercase orderno is blocked', order_no_blocked( $r ) );
 
 	// ── 4. 任何建單失敗訊息都不自帶「建立失敗：」（核心頁面會加一次） ──
 	$doubled = array_values( array_filter( $messages, static fn( $m ) => str_contains( (string) $m, CORE_PREFIX ) ) );

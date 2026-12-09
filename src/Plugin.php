@@ -12,6 +12,7 @@ use YangSheep\YSCartPaynow\Admin\PaynowSettings;
 use YangSheep\YSCartPaynow\Services\Shipping\Adapters\YSPaynowAdapter;
 use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowShipping;
 use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowCredentials;
+use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowPickupCompletion;
 use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowStatusCallback;
 use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowShipping711;
 use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowShippingFamily;
@@ -53,6 +54,8 @@ final class Plugin {
 		add_filter( 'ys_ec_before_create_shipment', [ $this, 'add_tcat_temperature_code' ], 10, 3 );
 		add_filter( 'ys_ec_shipping_carrier_adapter', [ $this, 'register_carrier_adapter' ], 10, 2 );
 		add_filter( 'ys_ec_shipping_provider_labels', [ $this, 'register_shipping_provider_label' ] );
+		// PayNow 取貨／配達完成（物流已落盤後）才用核心狀態 CAS 自動完成訂單；只認 PayNow 自己的回傳事件。
+		add_action( 'ys_ec_pipeline_state_advanced', [ YSPaynowPickupCompletion::class, 'handle' ], 10, 6 );
 	}
 
 	/**

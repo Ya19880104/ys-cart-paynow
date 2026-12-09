@@ -20,9 +20,10 @@ defined( 'ABSPATH' ) || exit;
 
 final class YSPaynowStatusCallback {
 
-	private const ACTION = 'paynow_shipping_status';
-	private const METHODS = [ 'ys_ec_paynow_ship_711', 'ys_ec_paynow_ship_family', 'ys_ec_paynow_ship_hilife', 'ys_ec_paynow_ship_tcat' ];
-	private const FIELDS = [ 'orderno', 'OriginOrderno', 'PayNowLogisticCode', 'Detail_Status_Description', 'paymentno', 'StoreDate', 'StoreTime', 'LogisticNumber' ];
+	// 取貨完成處理（YSPaynowPickupCompletion）以同一份收據動作、物流方式與欄位順序核對持久收據，所以公開。
+	public const ACTION = 'paynow_shipping_status';
+	public const METHODS = [ 'ys_ec_paynow_ship_711', 'ys_ec_paynow_ship_family', 'ys_ec_paynow_ship_hilife', 'ys_ec_paynow_ship_tcat' ];
+	public const FIELDS = [ 'orderno', 'OriginOrderno', 'PayNowLogisticCode', 'Detail_Status_Description', 'paymentno', 'StoreDate', 'StoreTime', 'LogisticNumber' ];
 
 	public static function handle( \WP_REST_Request $request ): \WP_REST_Response {
 		if ( ! Plugin::is_callback_processing_enabled() ) {

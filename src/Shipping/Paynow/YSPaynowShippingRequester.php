@@ -54,7 +54,7 @@ class YSPaynowShippingRequester {
 		$prepared = $this->prepare( $order_data );
 		if ( is_string( $prepared ) ) { return self::not_sent( $prepared ); }
 		[ 'account' => $account, 'api' => $api, 'order_no' => $order_no, 'amount' => $amount, 'service' => $service, 'description' => $description, 'sender_email' => $sender_email ] = $prepared;
-		// 收件人 Email 只用訂單的 Email。PayNow 會照收件人 Email 寄通知信，訂單沒有 Email 就送空字串，不拿商店或寄件人的信箱頂替。
+		// 收件人 Email 只用訂單的 Email；訂單沒有 Email 就送空字串，不拿商店或寄件人的信箱頂替。
 		// PayNow 宅配文件 1.9 第 7 頁 Receiver_Email 的「必須」欄是 Y、備註空白，所以鍵照送；WC 版與參考實作也是直接帶訂單 Email、不另補。
 		$receiver_email = self::text( $order_data['receiver_email'] ?? '' );
 		$params = [

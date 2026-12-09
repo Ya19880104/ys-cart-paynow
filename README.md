@@ -2,7 +2,7 @@
 
 External PayNow logistics provider for YS CART.
 
-**v1.1.17 | Bundled YS Plugin Hub Client 2.0.7**
+**v1.1.18 | Bundled YS Plugin Hub Client 2.0.7**
 
 ## Requirements
 
@@ -55,8 +55,8 @@ Production defaults to `https://yangsheep.com.tw`; staging may override the Hub 
 
 在 PayNow 物流設定的「寄件人資料」填寫寄件人電子郵件並儲存。留空時使用核心「商店資訊」的電子郵件；兩者皆未填寫時，建立物流單會提示先填寫，不會送出請求。格式不正確的設定不會覆蓋原值。
 
-PayNow 拒絕建立物流單時，畫面與訂單紀錄會顯示去除機密與控制字元後的失敗原因，最多 100 字。
+PayNow 拒絕建立物流單時，畫面與訂單紀錄會顯示去除機密與控制字元後的失敗原因，最多 100 字。回覆是失敗（F）、有失敗原因、沒有物流單號，而且訂單編號沒有對不上時，這次建單記為失敗，排除原因後可以再按「建立物流單」；其他沒有確認成功的情況記為結果未知，要先到 PayNow 後台核對。
 
-PayNow 回傳顧客已取貨或宅配已送達（物流代碼 8000、8500、500）時，處理中、待出貨、出貨中或已出貨的訂單會自動改為已完成，並寫一筆訂單紀錄；貨到付款訂單沒有付款時間時，一併記錄收到回傳的時間。其他狀態的訂單不變更，只寫訂單紀錄。
+PayNow 回傳顧客已取貨或宅配已送達（物流代碼 8000、8500、500）時，處理中、待出貨、出貨中或已出貨的訂單會自動改為「訂單完成」，並寫一筆訂單紀錄；貨到付款訂單沒有付款時間時，一併記錄收到回傳的時間。其他狀態的訂單不變更，只寫訂單紀錄。
 
 Enter the PayNow member account and API password in the provider settings. Old merchant/hash settings are not used. Copy the two merchant callback URLs from settings; the shipping-status URL contains a private site token and must not be put in logs or public code. The store-map URL returned by the headless API opens a local page that posts the reference form to PayNow.

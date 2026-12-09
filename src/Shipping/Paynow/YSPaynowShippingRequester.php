@@ -18,6 +18,12 @@ class YSPaynowShippingRequester {
 		'06' => '/Member/Order/PrintBlackCatLabel', '36' => '/Member/Order/PrintBlackCatLabel',
 	];
 
+	/**
+	 * 核心 YSShippingHandler::OUTCOME_PROVIDER_FAILED 的值：供應商明確拒絕、什麼都沒建立。
+	 * 核心只認這一個字串；沒帶 outcome 的失敗一律當結果未知（indeterminate），要人工裁決才能再建。
+	 */
+	private const OUTCOME_PROVIDER_FAILED = 'provider_failed';
+
 	/** 最後一次送出的回應中繼資料，只給建單失敗記錄用，不回傳、不存檔。 */
 	private array $last_http = [];
 
@@ -83,9 +89,14 @@ class YSPaynowShippingRequester {
 			$this->log_create_failure( ! is_array( $data ) ? 'non_json' : ( 'F' === ( $data['Status'] ?? null ) ? 'status_f' : 'missing_logistic_number' ), is_array( $data ) ? $data : null, $order_data, $params, $encrypted );
 			if ( is_array( $data ) && 'F' === ( $data['Status'] ?? null ) ) {
 				$reason = self::diagnostic_text( is_scalar( $data['ErrorMsg'] ?? null ) ? (string) $data['ErrorMsg'] : '', self::diagnostic_secrets( $params, $encrypted ), $account, 100, $encrypted );
+				$definite = '' !== $reason && self::is_definite_rejection( $data, $order_no );
 				if ( '' === $reason ) { $reason = __( '未提供失敗原因。', 'ys-cart-paynow' ); }
 				self::record_create_rejection( (int) ( $order_data['order_id'] ?? 0 ), $reason );
-				return self::failure( sprintf( __( '建立失敗：PayNow 回覆：%s', 'ys-cart-paynow' ), $reason ) );
+				// 核心訂單頁會在訊息前加「建立失敗：」，這裡不再自己加。
+				if ( $definite ) {
+					return [ 'success' => false, 'outcome' => self::OUTCOME_PROVIDER_FAILED, 'automatic_retry_allowed' => false, 'message' => sprintf( __( 'PayNow 回覆：%s', 'ys-cart-paynow' ), $reason ) ];
+				}
+				return self::failure( sprintf( __( 'PayNow 回覆：%s（無法確認 PayNow 沒有建立物流單，請先到 PayNow 後台核對）', 'ys-cart-paynow' ), $reason ) );
 			}
 			return self::failure( __( 'PayNow 未確認物流單建立成功。', 'ys-cart-paynow' ) );
 		}
@@ -182,6 +193,27 @@ class YSPaynowShippingRequester {
 		if ( is_wp_error( $response ) || 200 !== wp_remote_retrieve_response_code( $response ) ) { return self::failure( __( 'PayNow 連線未完成，請核對物流單狀態後再操作。', 'ys-cart-paynow' ) ); }
 		return [ 'success' => true, 'body' => wp_remote_retrieve_body( $response ) ];
 	}
+
+	/**
+	 * Status＝F 的這份回覆能不能證明 PayNow 沒有建立物流單（呼叫端已確認 HTTP 200、JSON 物件、Status 恰為 F）。
+	 *
+	 * 這是我們這一次 HTTPS 請求的直接回應（主機固定為 PayNow 兩個網域），PayNow 文件定義 F＝失敗；
+	 * 另外還要：沒有物流單號（任何大小寫的 LogisticNumber 都是空值或沒有）、錯誤訊息是非空字串、
+	 * 回覆若帶訂單編號（任何大小寫的 orderno）就必須是這次送出的編號。任何一項不符都不算明確拒絕。
+	 */
+	private static function is_definite_rejection( array $data, string $order_no ): bool {
+		$error = $data['ErrorMsg'] ?? null;
+		if ( ! is_string( $error ) || '' === trim( $error ) ) { return false; }
+		foreach ( $data as $key => $value ) {
+			$name = is_string( $key ) ? strtolower( $key ) : '';
+			if ( 'logisticnumber' === $name && ! self::is_blank( $value ) ) { return false; }
+			if ( 'orderno' === $name && ! self::is_blank( $value ) && ( ! is_scalar( $value ) || trim( (string) $value ) !== $order_no ) ) { return false; }
+		}
+		return true;
+	}
+
+	/** 沒有值：null 或只有空白的字串。0、false、陣列都不算沒有值。 */
+	private static function is_blank( $value ): bool { return null === $value || ( is_string( $value ) && '' === trim( $value ) ); }
 
 	/** 只記已去機密的拒絕原因；歷程寫入失敗也不重送請求。 */
 	private static function record_create_rejection( int $order_id, string $reason ): void {

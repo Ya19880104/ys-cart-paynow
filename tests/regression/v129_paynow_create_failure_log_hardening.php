@@ -113,7 +113,7 @@ namespace {
 	if ( [] !== $found ) { echo 'DIAG leaked ' . count( $found ) . ' personal value(s)' . PHP_EOL; }
 	check( 'unicode-escaped personal echo: no personal data in raw or \\u form', 1 === count( $ev ) && [] === $found );
 	check( 'unicode-escaped personal echo: message still readable', str_contains( (string) ( ctx_of( $ev )['paynow_error_msg'] ?? '' ), 'invalid' ) );
-	check( 'unicode-escaped personal echo: redacted merchant message and sent once', false === $r['success'] && str_starts_with( $r['message'], '建立失敗：PayNow 回覆：invalid ' ) && [] === leaks( [ $r['message'] ], $personal ) && 1 === $n );
+	check( 'unicode-escaped personal echo: redacted merchant message and sent once', false === $r['success'] && str_starts_with( $r['message'], 'PayNow 回覆：invalid ' ) && [] === leaks( [ $r['message'] ], $personal ) && 1 === $n );
 	check( 'unicode-escaped personal echo: no \\u escape left after redaction', 1 === count( $ev ) && 0 === residual_escapes( strings_of( $ev ) ) );
 
 	// 1U. 同樣的個資回顯，但 \u 後面的十六進位是大寫（.NET 風格）。

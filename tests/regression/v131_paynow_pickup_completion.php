@@ -6,6 +6,8 @@
  * dispatch 方式（六參數、listener 例外被接住）交給取貨完成處理。核心以有限替身代表，規則照 07531de0 讀碼：
  *   - YSOrder::transition_status：狀態不符回 lost；目標 completed 且 paid_at 空時補 paid_at（同 writes_paid_at）。
  *   - YSOrderAdmin::log_order_event_once：(order_id, action, idempotency_key) 唯一。
+ *   - YSOrder::get_status_label：照核心 get_all_statuses() 的狀態名稱（completed＝訂單完成、shipped＝運送中；舊值 paid、shipping 不在表內）。
+ * 1.1.18 補：同一物流單換號、物流單不再是 delivered 兩格；訂單已是訂單完成時紀錄用中性句；核心狀態 hook 執行中又收到同一事件。
  */
 namespace {
 	define( 'ABSPATH', __DIR__ . '/' );
@@ -115,6 +117,8 @@ namespace YangSheep\Ecommerce\Models {
 		const TRANSITION_WON = 'won', TRANSITION_LOST = 'lost', TRANSITION_ERROR = 'error';
 		public static array $calls = [];
 		public static ?\Closure $race = null;
+		/** CAS 已贏、核心同步狀態 hook 還在跑時要執行的動作（例如同一事件再被發一次）。 */
+		public static ?\Closure $after = null;
 		public static string $force = '';
 		public static function forget( $id ): void {}
 		public static function find( int $id ): ?object { $row = \Db::$orders[ $id ] ?? null; return null === $row ? null : (object) $row; }
@@ -127,12 +131,14 @@ namespace YangSheep\Ecommerce\Models {
 			$paid = \Db::$orders[ $id ]['paid_at'] ?? null;
 			if ( ( null === $paid || '' === $paid ) && in_array( $status, [ 'processing', 'completed' ], true ) ) { \Db::$orders[ $id ]['paid_at'] = \current_time( 'mysql' ); }
 			\Db::$orders[ $id ]['status'] = $status;
+			if ( null !== self::$after ) { $after = self::$after; self::$after = null; $after(); }
 			// 核心在 CAS 成立後才同步發 ys_ec_order_status_changed；第三方監聽丟例外時會從這裡冒出來。
 			if ( 'throw_after' === self::$force ) { throw new \RuntimeException( 'synthetic status listener failure' ); }
 			return self::TRANSITION_WON;
 		}
+		/** 照核心 07531de0 YSOrder::get_all_statuses()；不在表內的狀態回原字（同核心 get_status_label）。 */
 		public static function get_status_label( string $status ): string {
-			return [ 'pending' => '待付款', 'processing' => '處理中', 'awaiting_ship' => '待出貨', 'shipping' => '出貨中', 'shipped' => '已出貨', 'completed' => '已完成', 'cancelled' => '已取消', 'refunded' => '已退款', 'failed' => '付款失敗', 'trash' => '已刪除', 'paid' => '已付款' ][ $status ] ?? $status;
+			return [ 'pending' => '待付款', 'offline_payment' => '等候付款完成', 'remit_reported' => '已付款待確認', 'processing' => '已付款，處理中', 'awaiting_ship' => '等待出貨', 'shipped' => '運送中', 'completed' => '訂單完成', 'cancelled' => '已取消', 'timeout' => '逾時取消', 'failed' => '付款失敗', 'abnormal' => '訂單異常', 'refunded' => '已退款', 'trash' => '已刪除' ][ $status ] ?? $status;
 		}
 	}
 }
@@ -261,7 +267,7 @@ namespace {
 		Db::$orders[41] = order_row( 41, $order );
 		Db::$labels[7]  = label_row( 7, 41, 'ORDER41', 'L001', array_merge( [ 'shipping_method' => Db::$orders[41]['shipping_method_id'] ], $label ) );
 		Hooks::$published = []; Hooks::$listener_errors = []; Hooks::$defer = false; Hooks::$deferred = [];
-		YSOrder::$calls = []; YSOrder::$race = null; YSOrder::$force = '';
+		YSOrder::$calls = []; YSOrder::$race = null; YSOrder::$after = null; YSOrder::$force = '';
 		YSOrderAdmin::$fail = false; YSLogger::$entries = [];
 		\YangSheep\YSCartPaynow\Plugin::$enabled = true;
 	}
@@ -279,7 +285,7 @@ namespace {
 	check( 'completed' === Db::$orders[41]['status'], 'COD pickup completes the order' );
 	check( '2026-12-09 13:00:00' === Db::$orders[41]['paid_at'], 'COD pickup with empty paid_at records the time the callback was received' );
 	check( [ [ 41, 'processing', 'completed' ] ] === YSOrder::$calls, 'COD completion goes through one core status CAS from the observed status' );
-	check( 1 === count( Db::notes( 41 ) ) && str_contains( note_text( 41 ), '已完成' ) && str_contains( note_text( 41 ), '付款時間' ) && str_contains( note_text( 41 ), '8000' ), 'COD completion writes one plain order note mentioning the payment time' );
+	check( 1 === count( Db::notes( 41 ) ) && str_contains( note_text( 41 ), '自動改為「訂單完成」' ) && str_contains( note_text( 41 ), '付款時間' ) && str_contains( note_text( 41 ), '8000' ), 'COD completion writes one plain order note with the core status name and the payment time' );
 	check( 'system' === ( Db::notes( 41 )[0]['actor'] ?? null ) && 'processing' === ( Db::notes( 41 )[0]['status_from'] ?? null ) && 'completed' === ( Db::notes( 41 )[0]['status_to'] ?? null ), 'order note is a system entry with the status change' );
 	check( clean_run() && [] === warnings(), 'COD completion: no listener exception, no direct write, no warning' );
 
@@ -308,11 +314,17 @@ namespace {
 	check( 1 === count( Db::notes( 41 ) ) && str_contains( note_text( 41 ), '付款' ), 'prepaid order without paid_at gets one plain note' );
 
 	// ── 3. 已取消／已退款／付款失敗／垃圾桶／已完成／舊值已付款／待付款：不動＋紀錄 ──
-	foreach ( [ 'cancelled' => '已取消', 'refunded' => '已退款', 'failed' => '付款失敗', 'trash' => '已刪除', 'completed' => '已完成', 'paid' => '已付款', 'pending' => '待付款' ] as $status => $label ) {
+	// 狀態名稱照核心（舊值 paid 核心沒有中文名，由外掛補「已付款」）。
+	foreach ( [ 'cancelled' => '已取消', 'refunded' => '已退款', 'failed' => '付款失敗', 'trash' => '已刪除', 'completed' => '訂單完成', 'paid' => '已付款', 'pending' => '待付款', 'timeout' => '逾時取消', 'abnormal' => '訂單異常', 'offline_payment' => '等候付款完成', 'remit_reported' => '已付款待確認' ] as $status => $label ) {
 		seed( [ 'status' => $status ] );
 		deliver( '8000' );
 		check( $status === Db::$orders[41]['status'] && ORIGINAL_PAID === Db::$orders[41]['paid_at'] && [] === YSOrder::$calls, "{$status} order is not changed" );
-		check( 1 === count( Db::notes( 41 ) ) && str_contains( note_text( 41 ), $label ) && 'delivered' === Db::$orders[41]['shipping_status'], "{$status} order gets one plain note and logistics still recorded" );
+		check( 1 === count( Db::notes( 41 ) ) && str_contains( note_text( 41 ), '「' . $label . '」' ) && 'delivered' === Db::$orders[41]['shipping_status'], "{$status} order gets one plain note with the status name and logistics still recorded" );
+		if ( 'completed' === $status ) {
+			check( str_contains( note_text( 41 ), '訂單已是「訂單完成」' ) && ! str_contains( note_text( 41 ), '不變更' ), 'already completed order gets the neutral note (no "not changed" wording)' );
+		} else {
+			check( str_contains( note_text( 41 ), '訂單目前是「' . $label . '」，所以不變更訂單狀態' ), "{$status} order note explains the status was kept" );
+		}
 	}
 
 	// ── 4. 重送：冪等 ──
@@ -326,6 +338,19 @@ namespace {
 	Hooks::$published[ $event['event_id'] ]['state'] = 'pending';
 	$r = deliver( '8000' );
 	check( 200 === $r->status && $first[0] === Db::$orders[41] && 1 === count( Db::notes( 41 ) ) && $first[2] === count( YSOrder::$calls ) && clean_run(), 'provider resend through the receipt path republishes pending hook without a second write' );
+
+	// 同一事件在第一次「CAS 已贏、核心狀態 hook 還在跑」時又被發一次（核心註解：兩個呼叫端都可能發）。
+	// 只留一筆紀錄；不論哪一次先寫，留下的那句都不能說「這次沒處理」。
+	seed( [ 'paid_at' => null ] );
+	Hooks::$defer = true;
+	deliver( '8000' );
+	Hooks::$defer = false;
+	$event = Hooks::$deferred[0];
+	YSOrder::$after = static function () use ( $event ): void { Hooks::dispatch( $event ); };
+	Hooks::dispatch( $event );
+	$race_notes = Db::notes( 41 );
+	check( 'completed' === Db::$orders[41]['status'] && 1 === count( YSOrder::$calls ) && 1 === count( $race_notes ), 're-dispatch while core status hooks run: completes once with one note' );
+	check( 1 === count( $race_notes ) && ! str_contains( $race_notes[0]['message'], '不變更' ) && ( str_contains( $race_notes[0]['message'], '自動改為「訂單完成」' ) || str_contains( $race_notes[0]['message'], '訂單已是「訂單完成」' ) ), 're-dispatch while core status hooks run: the surviving note is not misleading' );
 
 	// ── 5. 舊物流單或別張單的事件：不動 ──
 	seed();
@@ -375,6 +400,45 @@ namespace {
 	foreach ( Db::$logs as $i => $log ) { if ( 'paynow_shipping_status' === $log['action'] ) { $meta = json_decode( $log['meta'], true ); ksort( $meta ); Db::$logs[ $i ]['meta'] = json_encode( $meta, JSON_PRETTY_PRINT ); } }
 	Hooks::dispatch( $event );
 	check( 'completed' === Db::$orders[41]['status'], 'receipt stored with reordered keys and whitespace (JSON column) still verifies' );
+
+	// 同一列物流單被換號（merchant_trade_no／provider_trade_no 改了）：舊事件不完成。
+	seed();
+	Hooks::$defer = true;
+	deliver( '8000' );
+	Hooks::$defer = false;
+	$event = Hooks::$deferred[0];
+	Db::$labels[7]['merchant_trade_no'] = 'ORDER41-R2';
+	Db::$labels[7]['provider_trade_no'] = 'L777';
+	Hooks::dispatch( $event );
+	check( 'processing' === Db::$orders[41]['status'] && [] === YSOrder::$calls && clean_run(), 'renumbered label row: the old event does not complete the order' );
+
+	seed();
+	Hooks::$defer = true;
+	deliver( '8000' );
+	Hooks::$defer = false;
+	$event = Hooks::$deferred[0];
+	Db::$labels[7]['merchant_trade_no'] = 'ORDER41-R2';
+	Hooks::dispatch( $event );
+	check( 'processing' === Db::$orders[41]['status'] && [] === YSOrder::$calls, 'label row with a different merchant number does not complete the order' );
+
+	seed();
+	Hooks::$defer = true;
+	deliver( '8000' );
+	Hooks::$defer = false;
+	$event = Hooks::$deferred[0];
+	Db::$labels[7]['provider_trade_no'] = 'L777';
+	Hooks::dispatch( $event );
+	check( 'processing' === Db::$orders[41]['status'] && [] === YSOrder::$calls, 'label row with a different PayNow number does not complete the order' );
+
+	// 物流單本身不再是 delivered（例如被改回到店），訂單仍是 delivered：不完成。
+	seed();
+	Hooks::$defer = true;
+	deliver( '8000' );
+	Hooks::$defer = false;
+	$event = Hooks::$deferred[0];
+	Db::$labels[7]['status'] = 'arrived';
+	Hooks::dispatch( $event );
+	check( 'processing' === Db::$orders[41]['status'] && [] === YSOrder::$calls && clean_run(), 'label no longer delivered: the event does not complete the order' );
 
 	// ── 6. 非 PayNow 物流／非取貨事件：不動 ──
 	seed();

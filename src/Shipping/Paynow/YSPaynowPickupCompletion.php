@@ -103,7 +103,11 @@ final class YSPaynowPickupCompletion {
 
 			$status = is_string( $order->status ?? null ) ? $order->status : '';
 			if ( ! in_array( $status, self::COMPLETABLE_STATUSES, true ) ) {
-				self::note( $order_id, $event_id, $code, $label_id, $status, $status, sprintf( 'PayNow 回傳顧客已取貨（物流代碼 %1$s），訂單目前是「%2$s」，所以不變更訂單狀態。', $code, self::status_label( $status ) ) );
+				// 已是訂單完成時用中性句：同一事件重送剛好撞上前一次正在完成時，留下的這一句才不會被讀成「這次沒處理」。
+				$message = self::COMPLETED === $status
+					? sprintf( 'PayNow 回傳顧客已取貨（物流代碼 %1$s），訂單已是「%2$s」。', $code, self::status_label( $status ) )
+					: sprintf( 'PayNow 回傳顧客已取貨（物流代碼 %1$s），訂單目前是「%2$s」，所以不變更訂單狀態。', $code, self::status_label( $status ) );
+				self::note( $order_id, $event_id, $code, $label_id, $status, $status, $message );
 				return;
 			}
 
@@ -228,8 +232,12 @@ final class YSPaynowPickupCompletion {
 		return is_string( $paid_at ) && '' !== trim( $paid_at ) && '0000-00-00 00:00:00' !== $paid_at;
 	}
 
+	/** 狀態名稱用核心的 get_status_label()；核心表內沒有的舊值 paid 補中文名，其他沒有名稱的照原字。 */
 	private static function status_label( string $status ): string {
 		$label = method_exists( YSOrder::class, 'get_status_label' ) ? (string) YSOrder::get_status_label( $status ) : $status;
+		if ( 'paid' === $status && 'paid' === $label ) {
+			$label = '已付款';
+		}
 		return '' !== $label ? $label : '未知';
 	}
 

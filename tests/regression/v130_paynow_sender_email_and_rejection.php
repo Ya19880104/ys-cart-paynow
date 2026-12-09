@@ -85,7 +85,7 @@ namespace {
 	check('both sources empty: no HTTP and plain actionable error', $n === 0 && $r === ['success' => false, 'message' => '請先在 PayNow 物流設定填寫寄件人電子郵件。']);
 	E::$settings['shipping_paynow_sender_email'] = 'sender@example.invalid';
 	[$r,$p,$n,$notes] = create('{"Status":"F","ErrorMsg":"請帶入寄件人電子郵件"}');
-	check('Status F exposes readable provider reason once', $n === 1 && $r === ['success' => false, 'message' => '建立失敗：PayNow 回覆：請帶入寄件人電子郵件']);
+	check('Status F exposes readable provider reason once', $n === 1 && $r === ['success' => false, 'outcome' => 'provider_failed', 'automatic_retry_allowed' => false, 'message' => 'PayNow 回覆：請帶入寄件人電子郵件']);
 	check('Status F writes one note bound to order', count($notes) === 1 && $notes[0][0] === 5 && $notes[0][1] === 'shipping_failed' && ($notes[0][2]['message'] ?? '') === '建立物流單失敗：請帶入寄件人電子郵件');
 	$secret_echo = function($a) {
 		$p = payload($a);
@@ -96,7 +96,7 @@ namespace {
 	$pc = P::pass_code('synthetic-merchant-77', 'YSLABCDEF0123456789A', '150', 'SyntheticApi!23');
 	check('merchant error and order note hide API password and PassCode', !str_contains($blob, 'SyntheticApi!23') && !str_contains($blob, rawurlencode('SyntheticApi!23')) && !str_contains(strtolower($blob), strtolower($pc)));
 	check('merchant error hides ciphertext and personal email', !str_contains($blob, $GLOBALS['calls'][0][1]['body']['JsonOrder']) && !str_contains($blob, 'sender@example.invalid'));
-	$reason = substr($r['message'] ?? '', strlen('建立失敗：PayNow 回覆：'));
+	$reason = substr($r['message'] ?? '', strlen('PayNow 回覆：'));
 	check('provider reason is readable plain text without controls and capped at 100 characters', str_starts_with($reason, '驗證失敗') && mb_strlen($reason, 'UTF-8') === 100 && !preg_match('/[\x00-\x1F\x7F<>]/', $reason));
 	check('order note uses the same capped redacted reason', count($notes) === 1 && ($notes[0][2]['message'] ?? '') === '建立物流單失敗：' . $reason);
 	foreach (['not-json', '{"Status":"S"}'] as $body) {
@@ -108,7 +108,7 @@ namespace {
 		check('missing or non-scalar ErrorMsg remains safe', !($r['success'] ?? true) && $n === 1 && count($notes) === 1 && !str_contains($r['message'] ?? '', 'Array'));
 	}
 	A::$throw = true; [$r,$p,$n] = create('{"Status":"F","ErrorMsg":"拒絕"}'); A::$throw = false;
-	check('note failure preserves rejection and does not resend', ($r['message'] ?? '') === '建立失敗：PayNow 回覆：拒絕' && $n === 1);
+	check('note failure preserves rejection and does not resend', ($r['message'] ?? '') === 'PayNow 回覆：拒絕' && ($r['outcome'] ?? null) === 'provider_failed' && $n === 1);
 	foreach (['01','03','05','23','36','06'] as $service) {
 		$s = new S(); $s->service = $service; $s->type = in_array($service, ['36','06'], true) ? 'home' : 'cvs';
 		[$r,$p] = create(extra: ['ReservedNo' => 'RES1'], shipping: $s);

@@ -126,10 +126,6 @@ namespace {
 		'F with array ErrorMsg' => resp( real_f( [ 'ErrorMsg' => [ '會員額度不足' ] ] ) ),
 		'F with numeric ErrorMsg' => resp( real_f( [ 'ErrorMsg' => 500 ] ) ),
 		'F whose ErrorMsg is only markup' => resp( real_f( [ 'ErrorMsg' => '<b></b>' ] ) ),
-		'F with another orderno' => resp( real_f( [ 'orderno' => 'YSLOTHER000000000000' ] ) ),
-		'F with another OrderNo' => resp( [ 'Status' => 'F', 'ErrorMsg' => '會員額度不足', 'OrderNo' => 'YSLOTHER000000000000' ] ),
-		'F with uppercase ORDERNO of another order' => resp( [ 'Status' => 'F', 'ErrorMsg' => '會員額度不足', 'ORDERNO' => 'YSLOTHER000000000000' ] ),
-		'F with array orderno' => resp( real_f( [ 'orderno' => [ ORDER_NO ] ] ) ),
 		'lowercase f status' => resp( real_f( [ 'Status' => 'f' ] ) ),
 		'padded F status' => resp( real_f( [ 'Status' => ' F' ] ) ),
 		'status N without number' => resp( real_f( [ 'Status' => 'N' ] ) ),
@@ -150,10 +146,24 @@ namespace {
 		$messages[] = $r['message'] ?? '';
 		check( $label . ' stays indeterminate (no provider_failed)', false === ( $r['success'] ?? null ) && 'indeterminate' === core_outcome( $r ) && ! array_key_exists( 'outcome', $r ) && 1 === $n );
 	}
+	// 1.1.20：Status F、有原因、四個編號都沒有值就一律明確拒絕，不再要求回覆帶的訂單編號相同。
+	foreach ( [
+		'F with another orderno' => resp( real_f( [ 'orderno' => 'YSLOTHER000000000000' ] ) ),
+		'F with another OrderNo' => resp( [ 'Status' => 'F', 'ErrorMsg' => '會員額度不足', 'OrderNo' => 'YSLOTHER000000000000' ] ),
+		'F with uppercase ORDERNO of another order' => resp( [ 'Status' => 'F', 'ErrorMsg' => '會員額度不足', 'ORDERNO' => 'YSLOTHER000000000000' ] ),
+		'F with array orderno' => resp( real_f( [ 'orderno' => [ ORDER_NO ] ] ) ),
+	] as $label => $response ) {
+		[ $r, $n ] = create( $response );
+		$messages[] = $r['message'] ?? '';
+		check( $label . ' and every number empty is a definite rejection', definite( $r ) && 'PayNow 回覆：會員額度不足' === ( $r['message'] ?? null ) && 1 === $n );
+	}
+	// 1.1.20：結果未知的訊息只寫 PayNow 回覆的事實，不再叫店家到 PayNow 後台核對。
 	[ $r ] = create( resp( real_f( [ 'LogisticNumber' => 'LN0001' ] ) ) );
-	check( 'F with a LogisticNumber tells the merchant to check PayNow before retrying', str_starts_with( (string) ( $r['message'] ?? '' ), 'PayNow 回覆：會員額度不足' ) && str_contains( (string) ( $r['message'] ?? '' ), 'PayNow 後台' ) );
+	check( 'F with a LogisticNumber states the reason and the number PayNow returned', 'PayNow 回覆：會員額度不足（回覆帶有物流單號 LN0001）' === ( $r['message'] ?? null ) );
 	[ $r ] = create( resp( [ 'Status' => 'F' ] ) );
-	check( 'F without a reason still says PayNow gave none and asks to check PayNow', str_contains( (string) ( $r['message'] ?? '' ), '未提供失敗原因' ) && str_contains( (string) ( $r['message'] ?? '' ), 'PayNow 後台' ) );
+	check( 'F without a reason says PayNow gave none', 'PayNow 回覆失敗，沒有提供原因。' === ( $r['message'] ?? null ) );
+	[ $r ] = create( resp( real_f( [ 'ErrorMsg' => [ '會員額度不足' ] ] ) ) );
+	check( 'F with array ErrorMsg is not taken as a reason', 'PayNow 回覆失敗，沒有提供原因。' === ( $r['message'] ?? null ) );
 
 	// ── 3. 成功路徑不受影響 ──
 	[ $r, $n ] = create( resp( [ 'Status' => 'S', 'LogisticNumber' => 'LN42', 'orderno' => ORDER_NO, 'paymentno' => 'P42', 'validationno' => 'V42' ] ) );
@@ -174,7 +184,8 @@ namespace {
 	function order_no_blocked( array $r ): bool { return false === ( $r['success'] ?? null ) && ! array_key_exists( 'outcome', $r ) && '物流回覆的訂單編號不符。' === ( $r['message'] ?? null ) && 'order_no_mismatch' === log_reason(); }
 
 	[ $r, $n ] = create( resp( doc_s() ) );
-	check( 'documented success with lowercase orderno equal to the sent number is created', created_ok( $r ) && 1 === $n && null === log_reason() );
+	// 1.1.20 起成功也寫一筆記錄（reason created）。
+	check( 'documented success with lowercase orderno equal to the sent number is created', created_ok( $r ) && 1 === $n && 'created' === log_reason() );
 	[ $r ] = create( resp( doc_s( [ 'orderno' => ' ' . ORDER_NO . ' ' ] ) ) );
 	check( 'lowercase orderno with surrounding spaces still equals the sent number', created_ok( $r ) );
 	[ $r ] = create( resp( array_diff_key( doc_s( [ 'OrderNo' => ORDER_NO ] ), [ 'orderno' => 1 ] ) ) );

@@ -5,6 +5,7 @@ namespace YangSheep\YSCartPaynow\Shipping\Paynow;
 defined( 'ABSPATH' ) || exit;
 
 use YangSheep\Ecommerce\Models\YSOrder;
+use YangSheep\Ecommerce\Services\Shipping\YSOrderDestination;
 use YangSheep\Ecommerce\Utils\YSLogger;
 use YangSheep\Ecommerce\YSEcommerce;
 
@@ -33,7 +34,23 @@ class YSPaynowShippingRequester {
 	 */
 	private const PROVIDER_NUMBER_KEYS = [ 'logisticnumber' => 'LogisticNumber', 'paymentno' => 'paymentno', 'validationno' => 'validationno', 'shipmentno' => 'ShipmentNo' ];
 
-	/** 最後一次送出的回應中繼資料，只給建單失敗記錄用，不回傳、不存檔。 */
+	/** 四種編號在店家訊息裡的名稱。 */
+	private const NUMBER_LABELS = [ 'LogisticNumber' => '物流單號', 'paymentno' => '貨運編號', 'validationno' => '驗證碼', 'ShipmentNo' => 'ShipmentNo' ];
+
+	/**
+	 * 外掛記錄要記下的回覆欄位（鍵名小寫 => 類型）。只記這些鍵；寄件人、收件人等其他鍵一律不記。
+	 * text：去機密的文字（同 diagnostic_text）；id：編號類，只留英數與 _ . -，不套電話、長字串規則，才不會把單號遮掉。
+	 * 建單：PayNow 宅配文件 1.9 第 9～10 頁 Add_Order 回傳欄位，加上正式站 F 回覆實際帶的 ShipmentNo、ErrorCode。
+	 * 查詢：第 11 頁 Get_Order_Info 回傳欄位中與貨態有關的。取消：回覆的狀態與訊息。
+	 */
+	private const CREATE_REPLY_FIELDS = [ 'status' => 'text', 'errormsg' => 'text', 'errorcode' => 'text', 'returnmsg' => 'text', 'logisticservice' => 'text', 'logisticnumber' => 'id', 'paymentno' => 'id', 'validationno' => 'id', 'shipmentno' => 'id', 'orderno' => 'id', 'logisticserviceid' => 'id' ];
+	private const QUERY_REPLY_FIELDS = [ 'status' => 'text', 'errormsg' => 'text', 'delivery_status' => 'text', 'detail_status_description' => 'text', 'logistic_serviece' => 'text', 'logisticnumber' => 'id', 'logno' => 'id', 'sno' => 'id', 'paynowlogisticcode' => 'id', 'paymentno' => 'id' ];
+	private const CANCEL_REPLY_FIELDS = [ 'status' => 'text', 'errormsg' => 'text', 'returnmsg' => 'text' ];
+
+	/** 建單記錄的 message 都用這個開頭（1.1.15～1.1.19 的舊記錄也是），訂單頁補正失敗原因時用它篩選。 */
+	public const CREATE_LOG_PREFIX = 'PayNow 建立物流單';
+
+	/** 最後一次送出的回應中繼資料，只給外掛記錄用，不回傳、不存檔。 */
 	private array $last_http = [];
 
 	public function __construct( private YSPaynowShipping $shipping ) {}
@@ -54,8 +71,7 @@ class YSPaynowShippingRequester {
 		$prepared = $this->prepare( $order_data );
 		if ( is_string( $prepared ) ) { return self::not_sent( $prepared ); }
 		[ 'account' => $account, 'api' => $api, 'order_no' => $order_no, 'amount' => $amount, 'service' => $service, 'description' => $description, 'sender_email' => $sender_email ] = $prepared;
-		// 收件人 Email 只用訂單的 Email；訂單沒有 Email 就送空字串，不拿商店或寄件人的信箱頂替。
-		// PayNow 宅配文件 1.9 第 7 頁 Receiver_Email 的「必須」欄是 Y、備註空白，所以鍵照送；WC 版與參考實作也是直接帶訂單 Email、不另補。
+		// 收件人 Email 只用顧客資料；缺值由共用 prepare() 在送出前拒絕，不拿商店或寄件人的信箱頂替。
 		$receiver_email = self::text( $order_data['receiver_email'] ?? '' );
 		$params = [
 			'user_account' => $account, 'apicode' => $api, 'OrderNo' => $order_no,
@@ -94,25 +110,46 @@ class YSPaynowShippingRequester {
 		$response = $this->request( '/api/Orderapi/Add_Order', 'POST', [ 'JsonOrder' => $encrypted ] );
 		// request() 一進來就清空回應暫存，送出後一定會寫入；失敗而暫存仍是空的，表示在送出前就擋下了。
 		if ( ! $response['success'] && [] === $this->last_http ) { return self::not_sent( (string) $response['message'] ); }
-		// 建單只送一次；失敗寫去機密摘要，明確拒絕時也讓店家看到原因。
-		if ( ! $response['success'] ) { $this->log_create_failure( isset( $this->last_http['transport_error'] ) ? 'transport_error' : 'http_status', null, $order_data, $params, $encrypted ); return $response; }
-		$data = json_decode( $response['body'], true );
-		if ( ! is_array( $data ) || 'F' === ( $data['Status'] ?? null ) || '' === self::text( $data['LogisticNumber'] ?? '' ) ) {
-			$this->log_create_failure( ! is_array( $data ) ? 'non_json' : ( 'F' === ( $data['Status'] ?? null ) ? 'status_f' : 'missing_logistic_number' ), is_array( $data ) ? $data : null, $order_data, $params, $encrypted );
-			if ( is_array( $data ) && 'F' === ( $data['Status'] ?? null ) ) {
-				$reason = self::diagnostic_text( is_scalar( $data['ErrorMsg'] ?? null ) ? (string) $data['ErrorMsg'] : '', self::diagnostic_secrets( $params, $encrypted ), $account, 100, $encrypted );
-				$definite = '' !== $reason && self::is_definite_rejection( $data, $order_no );
-				if ( '' === $reason ) { $reason = __( '未提供失敗原因。', 'ys-cart-paynow' ); }
-				self::record_create_rejection( (int) ( $order_data['order_id'] ?? 0 ), $reason, $definite );
-				// 核心訂單頁會在訊息前加「建立失敗：」，這裡不再自己加。
-				if ( $definite ) {
-					return [ 'success' => false, 'outcome' => self::OUTCOME_PROVIDER_FAILED, 'automatic_retry_allowed' => false, 'message' => sprintf( __( 'PayNow 回覆：%s', 'ys-cart-paynow' ), $reason ) ];
-				}
-				return self::failure( sprintf( __( 'PayNow 回覆：%s（無法確認 PayNow 沒有建立物流單，請先到 PayNow 後台核對）', 'ys-cart-paynow' ), $reason ) );
-			}
-			return self::failure( __( 'PayNow 未確認物流單建立成功。', 'ys-cart-paynow' ) );
+		// 建單只送一次。送出之後不論結果，都把 PayNow 回了什麼寫一筆去機密的記錄；店家訊息與訂單紀錄只寫 PayNow 回覆的事實。
+		$data = null;
+		if ( ! $response['success'] ) {
+			$reason = isset( $this->last_http['transport_error'] ) ? 'transport_error' : 'http_status';
+		} else {
+			$decoded = json_decode( $response['body'], true );
+			$data = is_array( $decoded ) ? $decoded : null;
+			if ( null === $data ) { $reason = 'non_json'; }
+			elseif ( 'F' === ( $data['Status'] ?? null ) ) { $reason = 'status_f'; }
+			elseif ( 'S' !== ( $data['Status'] ?? null ) ) { $reason = 'unexpected_status'; }
+			elseif ( '' === self::text( $data['LogisticNumber'] ?? '' ) ) { $reason = 'missing_logistic_number'; }
+			elseif ( self::order_no_mismatch( $data, $order_no ) ) { $reason = 'order_no_mismatch'; }
+			else { $reason = 'created'; }
 		}
-		if ( self::order_no_mismatch( $data, $order_no ) ) { $this->log_create_failure( 'order_no_mismatch', $data, $order_data, $params, $encrypted ); return self::failure( __( '物流回覆的訂單編號不符。', 'ys-cart-paynow' ) ); }
+		// 結果判定只看 PayNow 的原始回覆（未遮罩、未截斷），在組記錄之前做完；組記錄、寫記錄出錯都不改判定。
+		$duplicate = 'status_f' === $reason && null !== $data && self::mentions_duplicate( $data );
+		$definite = 'status_f' === $reason && null !== $data && self::is_definite_rejection( $data, $duplicate );
+		$outcome = 'created' === $reason ? 'created' : ( $definite ? self::OUTCOME_PROVIDER_FAILED : 'indeterminate' );
+		$level = 'created' === $reason ? 'info' : 'error';
+		try {
+			$context = $this->create_log_context( $reason, $data, $order_data, $params, $encrypted );
+			$message = 'created' === $reason ? '' : self::reply_message( $context, $duplicate );
+			$error = self::reply_error( $context['response'] ?? [] );
+			$context['outcome'] = $outcome;
+			if ( '' !== $message ) { $context['result_message'] = $message; }
+		} catch ( \Throwable $e ) {
+			unset( $e );
+			// 店家訊息改用固定字句（不碰回覆內容），記錄只留結果與訂單編號。
+			$message = 'created' === $reason ? '' : self::unlogged_message( $reason, $response );
+			$error = '';
+			$context = [ 'event' => 'add_order', 'reason' => $reason, 'order_id' => (int) ( $order_data['order_id'] ?? 0 ), 'order_no' => $order_no, 'outcome' => $outcome ];
+			if ( '' !== $message ) { $context['result_message'] = $message; }
+		}
+		self::write_log( $level, self::CREATE_LOG_PREFIX . '：' . ( '' !== $message ? $message : __( '成功。', 'ys-cart-paynow' ) ), $context );
+		if ( 'status_f' === $reason ) {
+			self::record_create_rejection( (int) ( $order_data['order_id'] ?? 0 ), $definite && '' !== $error ? sprintf( __( '建立物流單失敗：%s', 'ys-cart-paynow' ), $error ) : sprintf( __( '建立物流單時 %s', 'ys-cart-paynow' ), $message ) );
+		}
+		// 核心訂單頁會在訊息前加「建立失敗：」，這裡不再自己加。
+		if ( $definite ) { return [ 'success' => false, 'outcome' => self::OUTCOME_PROVIDER_FAILED, 'automatic_retry_allowed' => false, 'message' => $message ]; }
+		if ( 'created' !== $reason || null === $data ) { return self::failure( $message ); }
 		$data = self::without_secrets( $data, $api );
 		$data['OrderNo'] = $order_no;
 		$data['TotalAmount'] = $amount;
@@ -122,31 +159,251 @@ class YSPaynowShippingRequester {
 	public function query_status( string $label_id, array $context = [] ): array {
 		if ( '' === $label_id || ( isset( $context['provider_trade_no'] ) && $context['provider_trade_no'] !== $label_id ) || ( isset( $context['provider'] ) && 'paynow' !== $context['provider'] ) ) { return self::failure( __( '物流查詢資料不符。', 'ys-cart-paynow' ) ); }
 		$response = $this->request( '/api/Orderapi/Get_Order_Info?LogisticNumber=' . rawurlencode( $label_id ) . '&sno=1', 'GET' );
-		if ( ! $response['success'] ) { return $response; }
-		$data = json_decode( $response['body'], true );
-		if ( ! is_array( $data ) || ! empty( $data['ErrorMsg'] ) || 'F' === ( $data['Status'] ?? null ) ) { return self::failure( __( 'PayNow 未確認物流查詢結果。', 'ys-cart-paynow' ) ); }
+		// 沒送出（設定不完整）不記；送出之後不論結果都記一筆結果摘要。
+		if ( ! $response['success'] && [] === $this->last_http ) { return $response; }
+		$data = $response['success'] ? json_decode( $response['body'], true ) : null;
+		$result = $response['success'] ? $this->query_result( $data, $label_id, (string) $response['body'] ) : $response;
+		try {
+			$log = [ 'event' => 'get_order_info', 'outcome' => $result['success'] ? 'ok' : ( $response['success'] ? 'failed' : $this->unanswered_outcome() ), 'order_id' => (int) ( is_numeric( $context['order_id'] ?? null ) ? $context['order_id'] : 0 ), 'order_no' => self::text( $context['merchant_trade_no'] ?? '' ), 'logistic_number' => self::text( $label_id ) ]
+				+ $this->reply_context( is_array( $data ) ? $data : null, self::QUERY_REPLY_FIELDS, [ $this->shipping->get_apicode() ], $this->shipping->get_user_account(), '' );
+			if ( ! $result['success'] ) { $log['result_message'] = (string) $result['message']; }
+			self::write_log( $result['success'] ? 'info' : 'warning', __( 'PayNow 查詢物流單', 'ys-cart-paynow' ) . '：' . ( $result['success'] ? __( '成功。', 'ys-cart-paynow' ) : (string) $result['message'] ), $log );
+		} catch ( \Throwable $e ) { unset( $e ); }
+		return $result;
+	}
+
+	/** 查詢回覆轉成核心要的結果（1.1.19 起的判斷不變；失敗訊息只寫 PayNow 回了什麼）。 */
+	private function query_result( $data, string $label_id, string $body ): array {
+		if ( ! is_array( $data ) ) { return self::failure( $this->unexpected_reply_message( $body, [ $this->shipping->get_apicode() ], true ) ); }
+		// Every echoed identifier belongs to this request, including an optional LogNo.
+		foreach ( [ 'LogNo', 'LogisticNumber' ] as $field ) {
+			if ( array_key_exists( $field, $data ) && ( ! is_string( $data[ $field ] ) || $label_id !== $data[ $field ] ) ) {
+				return self::failure( __( '物流查詢回覆的單號不符。', 'ys-cart-paynow' ) );
+			}
+		}
+		// Get_Order_Info 的 Status 與 Add_Order 不同：0 是有效訂單，1 是無效訂單；無效不代表已取消，不能據此放掉建單。
+		if ( '1' === ( $data['Status'] ?? null ) ) {
+			// 無效回覆有時只有 Status，仍由請求本身的物流編號綁定。
+			return [
+				'success' => false, 'outcome' => 'provider_invalid', 'provider' => 'paynow',
+				'provider_trade_no' => $label_id, 'status' => 'invalid',
+				'message' => $this->reply_error_message( $data, [ $this->shipping->get_apicode() ], __( 'PayNow 回覆此物流單為無效訂單。', 'ys-cart-paynow' ) ),
+				'data' => [ 'ProviderQueryStatus' => '1', 'ProviderQueryReply' => self::without_secrets(
+					array_intersect_key( $data, array_flip( [ 'Status', 'ErrorMsg', 'LogNo', 'LogisticNumber', 'PayNowLogisticCode', 'Delivery_Status', 'Detail_Status_Description', 'paymentno' ] ) ),
+					$this->shipping->get_apicode()
+				) ],
+			];
+		}
+		if ( ! empty( $data['ErrorMsg'] ) || 'F' === ( $data['Status'] ?? null ) ) { return self::failure( $this->reply_error_message( $data, [ $this->shipping->get_apicode() ], __( 'PayNow 回覆失敗，沒有提供原因。', 'ys-cart-paynow' ) ) ); }
+		// 既有有效查詢可省略 Status；有帶時只接受字串 0，仍須通過下方單號與物流狀態檢查。
+		if ( array_key_exists( 'Status', $data ) && '0' !== $data['Status'] ) { return self::failure( __( 'PayNow 查詢回覆沒有有效的訂單狀態。', 'ys-cart-paynow' ) ); }
 		$home = in_array( $this->shipping->get_service_code(), [ '06', '36' ], true );
 		$text = $home ? ( $data['Detail_Status_Description'] ?? $data['Delivery_Status'] ?? '' ) : ( $data['Delivery_Status'] ?? $data['Detail_Status_Description'] ?? '' );
-		if ( '' === self::text( $text ) && ! array_key_exists( 'LogisticNumber', $data ) ) { return self::failure( __( '物流查詢回覆缺少狀態。', 'ys-cart-paynow' ) ); }
-		if ( isset( $data['LogisticNumber'] ) && self::text( $data['LogisticNumber'] ) !== $label_id ) { return self::failure( __( '物流查詢回覆的單號不符。', 'ys-cart-paynow' ) ); }
+		if ( '' === self::text( $data['LogisticNumber'] ?? '' ) || self::text( $data['LogisticNumber'] ) !== $label_id ) { return self::failure( __( '物流查詢回覆的單號不符。', 'ys-cart-paynow' ) ); }
 		$code = self::text( $data['PayNowLogisticCode'] ?? '' );
+		if ( '' === $code ) { return self::failure( __( '物流查詢回覆缺少狀態。', 'ys-cart-paynow' ) ); }
 		// 核心手動查詢只讀 data.ShipStatus；放物流代碼，不放回覆本身 S/F 的 Status。
 		return [ 'success' => true, 'status' => $code, 'status_text' => self::text( $text ), 'tracking_no' => self::text( $data['paymentno'] ?? $label_id ), 'data' => [ 'ShipStatus' => $code, 'ShipStatusMsg' => self::text( $text ) ], 'raw' => self::without_secrets( $data, $this->shipping->get_apicode() ) ];
+	}
+
+	/** 官方 C2C 2.5 的取消能力；全家不支援，其他服務未據此文件開放。 */
+	public static function cancellation_capability( string $service ): array {
+		if ( in_array( $service, [ '01', '05' ], true ) ) {
+			if ( ! self::core_manual_cancellation_ready() ) {
+				return [
+					'supported' => false,
+					'message' => __( '請先更新 YS CART 核心，再使用系統作廢物流單；也可以到 PayNow 後台作廢物流單。', 'ys-cart-paynow' ),
+				];
+			}
+			return [ 'supported' => true, 'message' => '' ];
+		}
+		return [
+			'supported' => false,
+			'message' => '03' === $service
+				? __( 'PayNow 全家店到店不支援系統作廢，請到 PayNow 後台作廢物流單。', 'ys-cart-paynow' )
+				: __( '這個物流方式請到 PayNow 後台作廢物流單。', 'ys-cart-paynow' ),
+		];
+	}
+
+	/** 只對新取消 API 驗明核心的人工處置政策；不以版本、事件名稱或未知 manifest 欄位推定。 */
+	private static function core_manual_cancellation_ready(): bool {
+		$core = '\\YangSheep\\Ecommerce\\Services\\Shipping\\YSOrderShippingCancellation';
+		try {
+			if ( ! class_exists( $core ) || ! method_exists( $core, 'provider_cancellation_policy' )
+				|| ! is_callable( [ $core, 'provider_cancellation_policy' ] ) ) {
+				return false;
+			}
+			$method = new \ReflectionMethod( $core, 'provider_cancellation_policy' );
+			if ( ! $method->isPublic() || ! $method->isStatic() ) {
+				return false;
+			}
+			return 'merchant_manual:v1' === $core::provider_cancellation_policy();
+		} catch ( \Throwable $error ) {
+			return false;
+		}
 	}
 
 	/** 新核心傳完整標籤 context；舊介面傳物流號時仍回 bool。 */
 	public function cancel_order( string|array $input ): bool|array {
 		$context = is_array( $input ) ? $input : [];
 		$number = self::text( is_array( $input ) ? ( $input['provider_trade_no'] ?? '' ) : $input );
+		$service = $this->shipping->get_service_code();
+		$capability = self::cancellation_capability( $service );
+		if ( ! $capability['supported'] ) {
+			$this->log_cancel( $number, $context, null, null, null, false, [], $capability['message'] );
+			return is_array( $input ) ? [ 'success' => false, 'outcome' => 'unsupported', 'message' => $capability['message'] ] : false;
+		}
 		$label = $this->bound_label( $number, $context );
 		$order = $label && class_exists( YSOrder::class ) ? YSOrder::find( (int) $label->order_id ) : null;
 		$original = $label && is_string( $label->raw_response ?? null ) ? json_decode( $label->raw_response, true ) : null;
-		$amount = is_array( $original ) && array_key_exists( 'TotalAmount', $original ) ? $original['TotalAmount'] : ( $order->total ?? null ); $ok = false;
-		if ( $label && is_scalar( $amount ) && is_numeric( $amount ) && (float) $amount >= 0 ) {
-			$response = $this->request( '/api/Orderapi/CancelOrder', 'DELETE', [ 'LogisticNumber' => $number, 'sno' => '1', 'PassCode' => YSPaynowProtocol::pass_code( $this->shipping->get_user_account(), $number, $amount, $this->shipping->get_apicode() ) ] );
-			if ( $response['success'] ) { $data = json_decode( $response['body'], true ); $ok = is_array( $data ) ? in_array( $data['Status'] ?? null, [ 'S', '0' ], true ) : 1 === preg_match( '/^(取消成功|訂單已取消)/u', trim( $response['body'] ) ); }
+		// 使用原建單金額與商家編號，不能用後來可能更改的 order.total 或 PayNow 物流號重建 PassCode。
+		$amount = is_array( $original ) && array_key_exists( 'TotalAmount', $original ) ? $original['TotalAmount'] : null;
+		$merchant = $label->merchant_trade_no ?? null;
+		$original_matches = is_array( $original ) && is_string( $merchant ) && '' !== $merchant
+			&& strlen( $merchant ) <= 30 && self::text( $merchant ) === $merchant;
+		if ( $original_matches ) {
+			foreach ( $original as $key => $value ) {
+				if ( is_string( $key ) && 'orderno' === strtolower( $key ) && ( ! is_string( $value ) || ! hash_equals( $merchant, $value ) ) ) {
+					$original_matches = false;
+				}
+			}
 		}
-		return is_array( $input ) ? [ 'success' => $ok, 'outcome' => $ok ? 'terminal_cancelled' : 'indeterminate', 'message' => $ok ? '' : __( '尚未確認物流單取消，請核對後再操作。', 'ys-cart-paynow' ) ] : $ok;
+		$bound_service = $label && 'paynow' === ( $label->provider ?? null )
+			&& $this->shipping->get_id() === ( $label->shipping_method ?? null )
+			&& $service === ( $label->logistics_subtype ?? null )
+			&& $number === ( $label->provider_trade_no ?? null )
+			&& ( ! array_key_exists( 'logistics_subtype', $context ) || $service === $context['logistics_subtype'] );
+		$amount_valid = ( is_string( $amount ) || is_int( $amount ) || is_float( $amount ) )
+			&& strlen( (string) $amount ) <= 64 && 1 === preg_match( '/\A[0-9]+(?:\.[0-9]+)?\z/D', (string) $amount )
+			&& is_finite( (float) $amount );
+		$ok = false;
+		$response = null; $data = null; $secrets = [];
+		if ( $bound_service && $original_matches && $amount_valid ) {
+			$pass = YSPaynowProtocol::pass_code( $this->shipping->get_user_account(), $merchant, $amount, $this->shipping->get_apicode() );
+			// 回覆內容（店家訊息與記錄）要遮的值：API 密碼、PassCode，以及這張訂單收件人的姓名、電話、地址。
+			$secrets = array_merge( [ $this->shipping->get_apicode(), $pass ], self::recipient_secrets( $order ) );
+			$response = $this->request( '/api/Orderapi/CancelOrder', 'DELETE', [ 'LogisticNumber' => $number, 'sno' => '1', 'PassCode' => $pass ] );
+			if ( $response['success'] ) {
+				$data = json_decode( $response['body'], true );
+				// 延續既有取消回覆的成功字句；JSON 字串與純文字用同一個完整比對，不把「取消成功但失敗」等前綴當成功。
+				$text_reply = JSON_ERROR_NONE === json_last_error() ? ( is_string( $data ) ? $data : null ) : $response['body'];
+				$ok = is_array( $data ) ? in_array( $data['Status'] ?? null, [ 'S', '0' ], true ) && empty( $data['ErrorMsg'] )
+					: is_string( $text_reply ) && 1 === preg_match( '/\A(?:S,訂單已取消|取消成功|訂單已取消)[。！!]?\z/u', trim( $text_reply ) );
+			}
+		}
+		$message = $ok ? '' : $this->cancel_failure_message( $response, $data, $secrets, null !== $label );
+		$this->log_cancel( $number, $context, $label, $response, $data, $ok, $secrets, $message );
+		return is_array( $input ) ? [ 'success' => $ok, 'outcome' => $ok ? 'terminal_cancelled' : 'indeterminate', 'message' => $message ] : $ok;
+	}
+
+	/**
+	 * 取消沒有成功時給店家看的事實，記錄也寫同一句：沒有送出、PayNow 沒有回應或回覆的 HTTP 狀態、PayNow 回覆的錯誤訊息或內容。
+	 * 回覆內容去掉 $secrets（API 密碼、PassCode、收件人資料）與會員帳號；整理內容時出錯就用固定字句。
+	 */
+	private function cancel_failure_message( ?array $response, $data, #[\SensitiveParameter] array $secrets, bool $has_bound_label = false ): string {
+		if ( null === $response ) {
+			return $has_bound_label
+				? __( '原建單資料不完整或與這張物流單不符，未送出作廢。請到 PayNow 後台作廢物流單。', 'ys-cart-paynow' )
+				: __( '沒有送出（找不到對應的 PayNow 物流單或金額）。', 'ys-cart-paynow' );
+		}
+		// 設定不完整沒送出、沒有回應、HTTP 不是 200：request() 已經寫好事實。
+		if ( empty( $response['success'] ) ) { return (string) ( $response['message'] ?? '' ); }
+		$not_cancelled = __( 'PayNow 回覆的不是取消成功。', 'ys-cart-paynow' );
+		if ( is_array( $data ) ) { return $this->reply_error_message( $data, $secrets, $not_cancelled ); }
+		// 純文字回覆（取消成功也是純文字）：照 PayNow 回的內容寫。
+		return $this->unexpected_reply_message( (string) ( $response['body'] ?? '' ), $secrets, false );
+	}
+
+	/**
+	 * 這張訂單收件人的姓名、電話、地址（遮罩用，不記錄、不回傳）：訂單的收件那組與帳單那組欄位；
+	 * 核心有 YSOrderDestination（3.0.2 起）時，另加它解析的收件段（有快照的單，建單送出的就是這份）。
+	 * 地址除了路段本身，也加上縣市區與郵遞區號組成的整串；路段是空的就不組，不單獨遮縣市區。少於 2 個字的不收。
+	 */
+	private static function recipient_secrets( ?object $order ): array {
+		if ( null === $order ) { return []; }
+		$sets = [];
+		foreach ( [ 'shipping_', 'billing_' ] as $prefix ) {
+			$set = [];
+			foreach ( [ 'name', 'phone', 'postcode', 'state', 'city', 'district', 'address', 'address2' ] as $key ) { $set[ $key ] = $order->{$prefix . $key} ?? ''; }
+			$sets[] = $set;
+		}
+		if ( class_exists( YSOrderDestination::class ) ) {
+			try {
+				$resolved = YSOrderDestination::resolve( $order );
+				$set = [ 'name' => $resolved['recipient_name'] ?? '', 'phone' => $resolved['recipient_phone'] ?? '' ];
+				foreach ( [ 'postcode', 'state', 'city', 'district', 'address', 'address2' ] as $key ) { $set[ $key ] = $resolved[ $key ] ?? ''; }
+				$sets[] = $set;
+			} catch ( \Throwable $e ) { unset( $e ); }
+		}
+		$values = [];
+		foreach ( $sets as $set ) {
+			$set = array_map( static fn( $value ) => is_scalar( $value ) ? trim( (string) $value ) : '', $set );
+			array_push( $values, $set['name'], $set['phone'], $set['address'], $set['address2'] );
+			if ( '' === $set['address'] ) { continue; }
+			$street = $set['city'] . $set['district'] . $set['address'];
+			$full = $set['state'] . $street . $set['address2'];
+			array_push( $values, $street, $full, $set['postcode'] . $street, $set['postcode'] . $full );
+		}
+		$values = array_filter( $values, static fn( string $value ) => ( function_exists( 'mb_strlen' ) ? mb_strlen( $value, 'UTF-8' ) : strlen( $value ) ) >= 2 );
+		return array_values( array_unique( $values ) );
+	}
+
+	/** 取消的結果摘要寫進外掛記錄：沒送出、PayNow 沒有回應、回覆不是取消成功、取消成功都記。不記 PassCode、API 密碼、完整帳號與收件人資料。 */
+	private function log_cancel( string $number, array $context, ?object $label, ?array $response, $data, bool $ok, #[\SensitiveParameter] array $secrets, string $message ): void {
+		try {
+			$sent = null !== $response && [] !== $this->last_http;
+			$outcome = ! $sent ? 'not_sent' : ( $ok ? 'cancelled' : ( empty( $response['success'] ) ? $this->unanswered_outcome() : 'not_cancelled' ) );
+			$order_id = $label ? ( $label->order_id ?? 0 ) : ( $context['order_id'] ?? 0 );
+			$log = [ 'event' => 'cancel_order', 'outcome' => $outcome, 'order_id' => (int) ( is_numeric( $order_id ) ? $order_id : 0 ), 'order_no' => self::text( $label ? ( $label->merchant_trade_no ?? '' ) : ( $context['merchant_trade_no'] ?? '' ) ), 'logistic_number' => $number ];
+			if ( $sent ) { $log += $this->reply_context( is_array( $data ) ? $data : null, self::CANCEL_REPLY_FIELDS, $secrets, $this->shipping->get_user_account(), '' ); }
+			self::write_log( $ok ? 'info' : 'warning', __( 'PayNow 取消物流單', 'ys-cart-paynow' ) . '：' . ( $ok ? __( '成功。', 'ys-cart-paynow' ) : $message ), $log );
+		} catch ( \Throwable $e ) { unset( $e ); }
+	}
+
+	/** 送出後沒有拿到 200 的回覆：連線失敗記 no_response，有 HTTP 狀態碼記 http_status（查詢、取消的記錄用）。 */
+	private function unanswered_outcome(): string {
+		return isset( $this->last_http['transport_error'] ) ? 'no_response' : 'http_status';
+	}
+
+	/**
+	 * PayNow 回覆的錯誤訊息（ErrorMsg，鍵名不分大小寫）去機密後最多 100 字，寫成「PayNow 回覆：…」；
+	 * 沒有可顯示的錯誤訊息，或整理內容時出錯，就回 $fallback。查詢、取消共用。
+	 */
+	private function reply_error_message( array $data, #[\SensitiveParameter] array $secrets, string $fallback ): string {
+		try {
+			$error = self::field( $data, 'errormsg' );
+			$error = is_string( $error ) || is_int( $error ) || is_float( $error ) ? self::clip( self::diagnostic_text( (string) $error, $secrets, $this->shipping->get_user_account() ), 100 ) : '';
+			if ( '' !== $error ) { return sprintf( __( 'PayNow 回覆：%s', 'ys-cart-paynow' ), $error ); }
+		} catch ( \Throwable $e ) { unset( $e ); }
+		return $fallback;
+	}
+
+	/**
+	 * 回覆不是 JSON 物件時給店家看的事實：內容是空的，或去機密後的前 100 字。
+	 * $unexpected：查詢要的是 JSON，寫「不是預期的格式」；取消本來就可能回純文字，直接寫「PayNow 回覆：…」。整理內容時出錯就不帶內容。
+	 */
+	private function unexpected_reply_message( string $body, #[\SensitiveParameter] array $secrets, bool $unexpected ): string {
+		if ( '' === $body ) { return __( 'PayNow 回覆的內容是空的。', 'ys-cart-paynow' ); }
+		$excerpt = '';
+		try {
+			$decoded = json_decode( $body );
+			$excerpt = self::clip( self::diagnostic_text( is_string( $decoded ) ? $decoded : $body, $secrets, $this->shipping->get_user_account() ), 100 );
+		} catch ( \Throwable $e ) { unset( $e ); }
+		if ( ! $unexpected ) { return '' !== $excerpt ? sprintf( __( 'PayNow 回覆：%s', 'ys-cart-paynow' ), $excerpt ) : __( 'PayNow 回覆的不是取消成功。', 'ys-cart-paynow' ); }
+		return '' !== $excerpt ? sprintf( __( 'PayNow 回覆的內容不是預期的格式：%s', 'ys-cart-paynow' ), $excerpt ) : __( 'PayNow 回覆的內容不是預期的格式。', 'ys-cart-paynow' );
+	}
+
+	/** 組建單記錄時出錯的店家訊息：只用固定字句與 request() 已寫好的連線結果，不碰回覆內容。 */
+	private static function unlogged_message( string $reason, array $response ): string {
+		return match ( $reason ) {
+			'transport_error', 'http_status' => (string) ( $response['message'] ?? '' ),
+			'status_f' => __( 'PayNow 回覆失敗（狀態 F），外掛整理回覆內容時出錯，沒有記下原因。', 'ys-cart-paynow' ),
+			'unexpected_status' => __( 'PayNow 沒有回覆建立成功的狀態 S，外掛整理回覆內容時出錯。', 'ys-cart-paynow' ),
+			'non_json' => __( 'PayNow 回覆的內容不是預期的格式。', 'ys-cart-paynow' ),
+			'missing_logistic_number' => __( 'PayNow 回覆沒有物流單號。', 'ys-cart-paynow' ),
+			'order_no_mismatch' => __( '物流回覆的訂單編號不符。', 'ys-cart-paynow' ),
+			default => __( 'PayNow 有回覆，外掛整理回覆內容時出錯。', 'ys-cart-paynow' ),
+		};
 	}
 
 	public function get_print_url( string|array $label_ids, array $context = [] ): string {
@@ -188,7 +445,10 @@ class YSPaynowShippingRequester {
 		return new \WP_REST_Response( $html, 200, [ 'Content-Type' => 'text/html; charset=UTF-8', 'Cache-Control' => 'no-store, private', 'Referrer-Policy' => 'no-referrer' ] );
 	}
 
-	private function request( string $path, string $method, #[\SensitiveParameter] array $body = [], int $timeout = 45 ): array {
+	/** PayNow API 逾時 30 秒（多數外掛的做法；1.1.19 以前建單、查詢、取消是 45 秒，列印網址原本就是 30 秒）。 */
+	private const HTTP_TIMEOUT = 30;
+
+	private function request( string $path, string $method, #[\SensitiveParameter] array $body = [], int $timeout = self::HTTP_TIMEOUT ): array {
 		// 先清掉上一筆回應暫存：這次沒送出時，建單失敗記錄不能拿上一筆的回應來寫。
 		$this->last_http = [];
 		$base = $this->shipping->get_api_base_url();
@@ -202,8 +462,29 @@ class YSPaynowShippingRequester {
 			$type = function_exists( 'wp_remote_retrieve_header' ) ? wp_remote_retrieve_header( $response, 'content-type' ) : '';
 			$this->last_http = [ 'http_status' => wp_remote_retrieve_response_code( $response ), 'content_type' => is_array( $type ) ? implode( ', ', array_filter( $type, 'is_string' ) ) : ( is_string( $type ) ? $type : '' ), 'body' => wp_remote_retrieve_body( $response ) ];
 		}
-		if ( is_wp_error( $response ) || 200 !== wp_remote_retrieve_response_code( $response ) ) { return self::failure( __( 'PayNow 連線未完成，請核對物流單狀態後再操作。', 'ys-cart-paynow' ) ); }
+		if ( is_wp_error( $response ) ) {
+			return self::failure( sprintf( __( 'PayNow 沒有回應（%s）', 'ys-cart-paynow' ), self::transport_type( method_exists( $response, 'get_error_code' ) ? (string) $response->get_error_code() : '', method_exists( $response, 'get_error_message' ) ? (string) $response->get_error_message() : '' ) ) );
+		}
+		$status = wp_remote_retrieve_response_code( $response );
+		// 有 HTTP 狀態碼就是 PayNow 有回覆，只是不是 200；只有連線沒有拿到回覆（上面）才寫「沒有回應」。
+		if ( 200 !== $status ) { return self::failure( sprintf( __( 'PayNow 回覆 HTTP %d', 'ys-cart-paynow' ), is_numeric( $status ) ? (int) $status : 0 ) ); }
 		return [ 'success' => true, 'body' => wp_remote_retrieve_body( $response ) ];
+	}
+
+	/**
+	 * 連線沒有拿到回覆時的原因（固定字串）：cURL 錯誤碼優先，其次看錯誤訊息的關鍵字；都對不上就寫連線錯誤加錯誤代碼（只留英數與 _ . -）。
+	 * 建單記錄、訂單頁補正舊記錄的原因共用這一份。
+	 */
+	public static function transport_type( string $code, string $message ): string {
+		$curl = 1 === preg_match( '/cURL error (\d+)/i', $message, $match ) ? (int) $match[1] : 0;
+		$by_code = [ 28 => '連線逾時', 6 => '找不到 PayNow 主機', 7 => '無法連線', 52 => '回傳內容是空的', 55 => '連線中斷', 56 => '連線中斷' ];
+		if ( isset( $by_code[ $curl ] ) ) { return $by_code[ $curl ]; }
+		if ( in_array( $curl, [ 35, 51, 53, 54, 58, 59, 60, 64, 66, 77, 80, 82, 83, 90, 91 ], true ) ) { return 'SSL 連線失敗'; }
+		foreach ( [ '/timed out|timeout/i' => '連線逾時', '/resolve host|name or service not known|getaddrinfo/i' => '找不到 PayNow 主機', '/failed to connect|connection refused|couldn\'t connect/i' => '無法連線', '/\bSSL\b|certificate/i' => 'SSL 連線失敗', '/empty reply/i' => '回傳內容是空的', '/connection reset|recv failure|send failure/i' => '連線中斷' ] as $pattern => $type ) {
+			if ( 1 === preg_match( $pattern, $message ) ) { return $type; }
+		}
+		$code = substr( (string) preg_replace( '/[^A-Za-z0-9_.\-]/', '', $code ), 0, 40 );
+		return '' !== $code ? '連線錯誤 ' . $code : '連線錯誤';
 	}
 
 	/**
@@ -224,6 +505,9 @@ class YSPaynowShippingRequester {
 		$sender_email = self::text( $order_data['sender_email'] ?? '' );
 		if ( '' === $sender_email ) { $sender_email = self::shop_email(); }
 		if ( '' === $sender_email ) { return __( '請先在 PayNow 物流設定填寫寄件人電子郵件。', 'ys-cart-paynow' ); }
+		if ( '' === self::text( $order_data['receiver_email'] ?? '' ) ) {
+			return __( '這張訂單沒有收件人 Email，PayNow 要求必填。請在訂單補上顧客 Email，再建立物流單', 'ys-cart-paynow' );
+		}
 		// 核心傳整數金額；PayNow 文件與參考實作的 TotalAmount 都是字串，建單 JSON、PassCode、標籤紀錄一律用同一個字串。
 		return [ 'account' => $account, 'api' => $api, 'order_no' => $order_no, 'amount' => (string) $amount, 'service' => $service, 'description' => $description, 'sender_email' => $sender_email ];
 	}
@@ -237,23 +521,137 @@ class YSPaynowShippingRequester {
 	}
 
 	/**
-	 * Status＝F 的這份回覆能不能證明 PayNow 沒有建立物流單（呼叫端已確認 HTTP 200、JSON 物件、Status 恰為 F）。
+	 * Status 恰為 F 的這份回覆是不是 PayNow 明確拒絕、什麼都沒建立。$data 是 PayNow 的原始回覆（未遮罩、未截斷），不是記錄的內容。
 	 *
-	 * 這是我們這一次 HTTPS 請求的直接回應（主機固定為 PayNow 兩個網域），PayNow 文件定義 F＝失敗；
-	 * 另外還要：錯誤訊息是非空字串；LogisticNumber、paymentno、validationno、ShipmentNo（鍵名不分大小寫）都是空值或沒有；
-	 * 回覆若帶訂單編號（任何大小寫的 orderno）就必須是這次送出的編號；錯誤或回傳訊息沒有提到「重複」「已存在」這類字眼。
-	 * 任何一項不符都不算明確拒絕。
+	 * 這是我們這一次 HTTPS 請求的直接回應（主機固定為 PayNow 兩個網域），PayNow 文件定義 F＝失敗。其餘條件：
+	 * 錯誤訊息（ErrorMsg，鍵名不分大小寫）是字串，還原 %XX、HTML 實體、字面 \uXXXX 並去掉標籤後還有空白以外的字（同畫面顯示）；
+	 * LogisticNumber、paymentno、validationno、ShipmentNo（鍵名不分大小寫）都是空值或沒有；
+	 * 錯誤或回傳訊息沒有提到「重複」「已存在」這類字眼（$duplicate，原文與還原後的文字都看）。
+	 * 都符合就一律算明確拒絕。回覆帶任何編號表示 PayNow 那邊可能已經建立了東西；提到重複表示 PayNow 那邊已經有這個訂單編號的物流單，這兩種都不算。
 	 */
-	private static function is_definite_rejection( array $data, string $order_no ): bool {
-		$error = $data['ErrorMsg'] ?? null;
-		if ( ! is_string( $error ) || '' === trim( $error ) ) { return false; }
-		if ( in_array( true, self::provider_numbers_present( $data ), true ) ) { return false; }
-		foreach ( $data as $key => $value ) {
-			$name = is_string( $key ) ? strtolower( $key ) : '';
-			if ( 'orderno' === $name && ! self::is_blank( $value ) && ( ! is_scalar( $value ) || trim( (string) $value ) !== $order_no ) ) { return false; }
-			if ( in_array( $name, [ 'errormsg', 'returnmsg' ], true ) && is_scalar( $value ) && self::mentions_existing_order( (string) $value ) ) { return false; }
+	private static function is_definite_rejection( array $data, bool $duplicate ): bool {
+		$error = self::field( $data, 'errormsg' );
+		if ( ! is_string( $error ) || ! self::has_text( $error ) ) { return false; }
+		return ! in_array( true, self::provider_numbers_present( $data ), true ) && ! $duplicate;
+	}
+
+	/**
+	 * 錯誤或回傳訊息（鍵名不分大小寫）提到重複、已存在這類字眼：原文或還原 %XX、HTML 實體、字面 \uXXXX 後的文字有提到就算。
+	 * 建單判定時傳 PayNow 的原始回覆；補正舊記錄時只有記錄裡的欄位可看。
+	 */
+	private static function mentions_duplicate( array $fields ): bool {
+		foreach ( $fields as $key => $value ) {
+			if ( ! is_string( $key ) || ! in_array( strtolower( $key ), [ 'errormsg', 'returnmsg' ], true ) || ! is_scalar( $value ) ) { continue; }
+			if ( self::mentions_existing_order( (string) $value ) || self::mentions_existing_order( self::decoded_text( (string) $value ) ) ) { return true; }
 		}
-		return true;
+		return false;
+	}
+
+	/**
+	 * 判定與畫面共用的文字還原：%XX、JSON 的 \/ 與字面 \uXXXX、HTML 實體，拿掉 script／style 與標籤。不遮罩、不截斷。
+	 * diagnostic_text() 先做這一步再遮罩，判定看到的字和店家看到的字是同一段。
+	 */
+	private static function decoded_text( string $text ): string {
+		$text = self::unescape_unicode( str_replace( '\\/', '/', rawurldecode( $text ) ) );
+		$text = function_exists( 'mb_scrub' ) ? mb_scrub( $text, 'UTF-8' ) : (string) preg_replace( '/[^\x09\x0A\x0D\x20-\x7E]/', '?', $text );
+		$text = (string) preg_replace( '#<(script|style)\b[^>]*>.*?</\1\s*>#is', ' ', $text );
+		return html_entity_decode( strip_tags( $text ), ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+	}
+
+	/** 還原後去掉控制字元與空白（含 NBSP、全形空白）還有字。只有 %20、&nbsp; 這類空白的錯誤訊息算沒有原因。 */
+	private static function has_text( string $text ): bool {
+		return '' !== trim( (string) preg_replace( '/[\p{Cc}\p{Cf}\s]+/u', ' ', self::decoded_text( $text ) ) );
+	}
+
+	/**
+	 * 給店家看的建單結果（只寫 PayNow 回了什麼），$context 是建單記錄的內容。
+	 * 建單當下與訂單頁補正舊記錄（YSPaynowFailureReason）共用這一份，兩邊寫出來的字一樣。成功或認不得的記錄回空字串。
+	 * $duplicate：建單當下由原始回覆判斷的「提到重複」；補正舊記錄時不傳（null），改看記錄裡的欄位。
+	 */
+	public static function reply_message( array $context, ?bool $duplicate = null ): string {
+		$fields = is_array( $context['response'] ?? null ) ? $context['response'] : [];
+		switch ( $context['reason'] ?? null ) {
+			case 'transport_error':
+				$type = is_string( $context['transport_type'] ?? null ) && '' !== $context['transport_type'] ? self::clip( $context['transport_type'], 60 ) : self::transport_type( is_scalar( $context['transport_code'] ?? null ) ? (string) $context['transport_code'] : '', is_scalar( $context['transport_message'] ?? null ) ? (string) $context['transport_message'] : '' );
+				return sprintf( __( 'PayNow 沒有回應（%s）', 'ys-cart-paynow' ), $type );
+			case 'http_status':
+				// 有 HTTP 狀態碼就是 PayNow 有回覆，只是不是 200。
+				return sprintf( __( 'PayNow 回覆 HTTP %d', 'ys-cart-paynow' ), is_numeric( $context['http_status'] ?? null ) ? (int) $context['http_status'] : 0 );
+			case 'non_json':
+				$excerpt = is_string( $context['body_excerpt'] ?? null ) ? self::clip( $context['body_excerpt'], 100 ) : '';
+				if ( '' !== $excerpt ) { return sprintf( __( 'PayNow 回覆的內容不是預期的格式：%s', 'ys-cart-paynow' ), $excerpt ); }
+				return 0 === ( $context['body_length'] ?? null ) ? __( 'PayNow 回覆的內容是空的。', 'ys-cart-paynow' ) : __( 'PayNow 回覆的內容不是預期的格式。', 'ys-cart-paynow' );
+			case 'status_f':
+				$error = self::reply_error( $fields );
+				$facts = [];
+				$numbers = self::numbers_text( $fields );
+				if ( '' !== $numbers ) { $facts[] = sprintf( __( '回覆帶有%s', 'ys-cart-paynow' ), $numbers ); }
+				if ( null === $duplicate ? self::mentions_duplicate( $fields ) : $duplicate ) { $facts[] = __( 'PayNow 表示這個訂單編號已有物流單', 'ys-cart-paynow' ); }
+				$head = '' !== $error ? sprintf( __( 'PayNow 回覆：%s', 'ys-cart-paynow' ), $error ) : __( 'PayNow 回覆失敗，沒有提供原因', 'ys-cart-paynow' );
+				if ( [] !== $facts ) { return $head . '（' . implode( '；', $facts ) . '）'; }
+				return '' !== $error ? $head : $head . '。';
+			case 'missing_logistic_number':
+				$error = self::reply_error( $fields );
+				$status = self::field( $fields, 'status' );
+				$status = is_string( $status ) || is_int( $status ) ? self::clip( (string) $status, 20 ) : '';
+				$numbers = self::numbers_text( $fields );
+				if ( '' !== $error ) {
+					$facts = array_values( array_filter( [ '' !== $status ? sprintf( __( '狀態 %s', 'ys-cart-paynow' ), $status ) : '', __( '沒有物流單號', 'ys-cart-paynow' ), '' !== $numbers ? sprintf( __( '回覆帶有%s', 'ys-cart-paynow' ), $numbers ) : '' ] ) );
+					return sprintf( __( 'PayNow 回覆：%s', 'ys-cart-paynow' ), $error ) . '（' . implode( '，', $facts ) . '）';
+				}
+				$head = '' !== $status ? sprintf( __( 'PayNow 回覆狀態 %s，但沒有物流單號', 'ys-cart-paynow' ), $status ) : __( 'PayNow 回覆沒有狀態，也沒有物流單號', 'ys-cart-paynow' );
+				return $head . ( '' !== $numbers ? '，' . sprintf( __( '回覆帶有%s', 'ys-cart-paynow' ), $numbers ) : '' ) . '。';
+			case 'order_no_mismatch':
+				return __( '物流回覆的訂單編號不符。', 'ys-cart-paynow' );
+			case 'unexpected_status':
+				$status = self::field( $fields, 'status' );
+				$status = is_string( $status ) || is_int( $status ) ? self::clip( (string) $status, 20 ) : '';
+				return '' !== $status ? sprintf( __( 'PayNow 回覆狀態 %s（建立成功應為 S）。', 'ys-cart-paynow' ), $status ) : __( 'PayNow 回覆沒有建立結果狀態。', 'ys-cart-paynow' );
+		}
+		return '';
+	}
+
+	/** 回覆的錯誤訊息（ErrorMsg，鍵名不分大小寫），最多 100 字；沒有或不是文字、數字時回空字串。 */
+	private static function reply_error( $fields ): string {
+		$error = is_array( $fields ) ? self::field( $fields, 'errormsg' ) : null;
+		return is_string( $error ) || is_int( $error ) || is_float( $error ) ? self::clip( (string) $error, 100 ) : '';
+	}
+
+	/** 回覆帶有的編號：「貨運編號 P0001、驗證碼 V0001」；值不是可顯示的編號（例如 true、陣列、已遮掉）時只寫名稱。 */
+	private static function numbers_text( array $fields ): string {
+		$parts = [];
+		foreach ( self::number_details( $fields ) as $name => $value ) { $parts[] = self::NUMBER_LABELS[ $name ] . ( '' !== $value ? ' ' . $value : '' ); }
+		return implode( '、', $parts );
+	}
+
+	/** 有值的編號（名稱 => 可顯示的值，不能顯示時是空字串），順序固定為 LogisticNumber、paymentno、validationno、ShipmentNo。 */
+	private static function number_details( array $fields ): array {
+		$out = [];
+		foreach ( self::PROVIDER_NUMBER_KEYS as $lower => $name ) {
+			foreach ( $fields as $key => $value ) {
+				if ( ! is_string( $key ) || strtolower( $key ) !== $lower || self::is_blank( $value ) ) { continue; }
+				$out[ $name ] = is_int( $value ) || ( is_string( $value ) && 1 === preg_match( '/^[A-Za-z0-9_.\-]{1,50}$/D', $value ) ) ? (string) $value : '';
+				break;
+			}
+		}
+		return $out;
+	}
+
+	/** 鍵名不分大小寫取欄位：先取第一個有值的，都沒值就取第一個出現的，沒有這個鍵回 null。 */
+	private static function field( array $fields, string $lower ) {
+		$first = null; $found = false;
+		foreach ( $fields as $key => $value ) {
+			if ( ! is_string( $key ) || strtolower( $key ) !== $lower ) { continue; }
+			if ( ! self::is_blank( $value ) ) { return $value; }
+			if ( ! $found ) { $first = $value; $found = true; }
+		}
+		return $first;
+	}
+
+	/** 單行、去控制字元與標籤、最多 $limit 字。 */
+	private static function clip( string $text, int $limit ): string {
+		$text = trim( (string) preg_replace( '/[\p{Cc}\p{Cf}\s]+/u', ' ', strip_tags( $text ) ) );
+		return trim( function_exists( 'mb_substr' ) ? mb_substr( $text, 0, $limit, 'UTF-8' ) : substr( $text, 0, $limit ) );
 	}
 
 	/** 四種編號各自有沒有值（鍵名不分大小寫；null 與空白字串算沒有，其他都算有）。只回有無，不回值。 */
@@ -287,13 +685,10 @@ class YSPaynowShippingRequester {
 	/** 沒有值：null 或只有空白的字串。0、false、陣列都不算沒有值。 */
 	private static function is_blank( $value ): bool { return null === $value || ( is_string( $value ) && '' === trim( $value ) ); }
 
-	/** 只記已去機密的拒絕原因；無法確認 PayNow 沒建單時，提醒店家先到 PayNow 後台核對。歷程寫入失敗也不重送請求。 */
-	private static function record_create_rejection( int $order_id, string $reason, bool $definite ): void {
+	/** PayNow 回覆失敗（F）時寫一筆訂單紀錄，內容是已去機密的店家訊息。歷程寫入失敗也不重送請求。 */
+	private static function record_create_rejection( int $order_id, string $message ): void {
 		try {
 			if ( $order_id > 0 && class_exists( '\\YangSheep\\Ecommerce\\Admin\\YSOrderAdmin' ) ) {
-				$message = $definite
-					? sprintf( __( '建立物流單失敗：%s', 'ys-cart-paynow' ), $reason )
-					: sprintf( __( '建立物流單失敗：%s（無法確認 PayNow 沒有建立物流單，請到 PayNow 後台核對）', 'ys-cart-paynow' ), $reason );
 				\YangSheep\Ecommerce\Admin\YSOrderAdmin::log_order_event( $order_id, 'shipping_failed', [ 'message' => $message ] );
 			}
 		} catch ( \Throwable $e ) { unset( $e ); }
@@ -312,47 +707,85 @@ class YSPaynowShippingRequester {
 	}
 
 	/**
-	 * 建單送出後沒確認成功時，寫一筆回應摘要到外掛記錄（channel paynow_shipping）。
-	 * 不寫 API 密碼、JsonOrder 密文、PassCode、完整會員帳號（只留末 2 碼）與收件人、寄件人資料；
-	 * 非 JSON 回應只記長度、Content-Type 和去機密後的前 200 字。JSON 回應另記 LogisticNumber、paymentno、validationno、
-	 * ShipmentNo 各自有沒有值（只記 true／false，不記值）。記錄失敗不影響建單結果。
+	 * 建單送出後的記錄內容（channel paynow_shipping，每次送出都記一筆，成功也記）。
+	 * 記：訂單 ID、送出的 OrderNo、服務、取貨付款、帳號末 2 碼、送出時是空值的欄位名、HTTP 狀態、Content-Type、回覆長度，
+	 * 以及 PayNow 回覆的 CREATE_REPLY_FIELDS 欄位與值（去機密）；非 JSON 回覆記去機密的前 200 字；連線失敗記錯誤代碼、訊息與原因。
+	 * 不記 API 密碼、PassCode、JsonOrder 密文、完整會員帳號與收件人、寄件人的姓名、電話、Email、地址。
 	 */
-	private function log_create_failure( string $reason, ?array $data, array $order_data, #[\SensitiveParameter] array $params, #[\SensitiveParameter] string $encrypted ): void {
+	private function create_log_context( string $reason, ?array $data, array $order_data, #[\SensitiveParameter] array $params, #[\SensitiveParameter] string $encrypted ): array {
+		$account = is_string( $params['user_account'] ?? null ) ? $params['user_account'] : '';
+		$empty = [];
+		foreach ( $params as $field => $value ) { if ( is_string( $field ) && '' === $value ) { $empty[] = $field; } }
+		$context = [
+			'event' => 'add_order', 'reason' => $reason, 'order_id' => (int) ( $order_data['order_id'] ?? 0 ), 'order_no' => self::text( $params['OrderNo'] ?? '' ),
+			'service' => self::text( $params['Logistic_service'] ?? '' ), 'deliver_mode' => self::text( $params['DeliverMode'] ?? '' ),
+			'user_account_tail' => self::account_tail( $account ), 'empty_fields' => $empty,
+		];
+		$context += $this->reply_context( $data, self::CREATE_REPLY_FIELDS, self::diagnostic_secrets( $params, $encrypted ), $account, $encrypted );
+		// 四種編號各自有沒有值（true／false），值記在 response 裡。
+		if ( null !== $data ) { $context['numbers_present'] = self::provider_numbers_present( $data ); }
+		return $context;
+	}
+
+	/** 這次送出拿到的回覆摘要（建單、查詢、取消共用）：連線失敗的原因，或 HTTP 狀態、Content-Type、長度加上白名單欄位或去機密的前 200 字。 */
+	private function reply_context( ?array $data, array $spec, #[\SensitiveParameter] array $secrets, #[\SensitiveParameter] string $account, #[\SensitiveParameter] string $cipher ): array {
+		if ( isset( $this->last_http['transport_error'] ) ) {
+			$error = $this->last_http['transport_error'];
+			$code = method_exists( $error, 'get_error_code' ) ? (string) $error->get_error_code() : '';
+			$message = method_exists( $error, 'get_error_message' ) ? (string) $error->get_error_message() : '';
+			return [ 'transport_code' => self::diagnostic_text( $code, $secrets, $account, 60, $cipher ), 'transport_message' => self::diagnostic_text( $message, $secrets, $account, 200, $cipher ), 'transport_type' => self::transport_type( $code, $message ) ];
+		}
+		$body = is_string( $this->last_http['body'] ?? null ) ? $this->last_http['body'] : '';
+		$out = [
+			'http_status' => (int) ( is_numeric( $this->last_http['http_status'] ?? null ) ? $this->last_http['http_status'] : 0 ),
+			'content_type' => substr( (string) preg_replace( '/[^\x20-\x7E]/', '', (string) ( $this->last_http['content_type'] ?? '' ) ), 0, 100 ),
+			'body_length' => strlen( $body ),
+		];
+		if ( null === $data ) {
+			// 整段回應能解成 JSON 字串時，用解開後的字串（裡面的 \uXXXX、\/ 都已還原）。
+			$decoded = json_decode( $body );
+			$out['body_excerpt'] = self::diagnostic_text( is_string( $decoded ) ? $decoded : $body, $secrets, $account, 200, $cipher );
+			return $out;
+		}
+		$out['response'] = [];
+		foreach ( $data as $key => $value ) {
+			if ( is_string( $key ) && isset( $spec[ strtolower( $key ) ] ) && count( $out['response'] ) < 40 ) { $out['response'][ $key ] = self::reply_value( $value, $spec[ strtolower( $key ) ], $secrets, $account, $cipher ); }
+		}
+		$out['response_fields'] = array_slice( array_values( array_filter( array_keys( $data ), static fn( $field ) => is_string( $field ) && 1 === preg_match( '/^[A-Za-z0-9_]{1,40}$/D', $field ) ) ), 0, 30 );
+		return $out;
+	}
+
+	/**
+	 * 一個回覆欄位的記錄值：null、true／false 原樣；文字去機密；編號只留英數與 _ . -；
+	 * 陣列、物件記空陣列（不記內容；仍算「有值」，也不會被當成文字原因）。
+	 */
+	private static function reply_value( $value, string $type, #[\SensitiveParameter] array $secrets, #[\SensitiveParameter] string $account, #[\SensitiveParameter] string $cipher ) {
+		if ( null === $value || is_bool( $value ) ) { return $value; }
+		if ( ! is_scalar( $value ) ) { return []; }
+		$text = (string) $value;
+		$clean = 'text' === $type ? self::diagnostic_text( $text, $secrets, $account, 200, $cipher ) : self::identifier( $text, $secrets, $account, $cipher );
+		return ! is_string( $value ) && $clean === $text ? $value : $clean;
+	}
+
+	/**
+	 * 編號類欄位的記錄值：只留英數與 _ . -，最多 50 字。含 API 密碼、PassCode、密文片段、會員帳號或這張單的寄件人、收件人資料時整個遮掉；
+	 * 原本有值、清完卻是空的也記成 [redacted]，有沒有值的判斷才不會變。
+	 */
+	private static function identifier( string $value, #[\SensitiveParameter] array $secrets, #[\SensitiveParameter] string $account, #[\SensitiveParameter] string $cipher ): string {
+		if ( '' === trim( $value ) ) { return ''; }
+		foreach ( array_merge( $secrets, [ $account ] ) as $secret ) {
+			$secret = (string) $secret;
+			if ( strlen( $secret ) >= 4 && false !== stripos( $value, $secret ) ) { return '[redacted]'; }
+		}
+		if ( self::mask_cipher_fragments( $value, $cipher ) !== $value ) { return '[redacted]'; }
+		$clean = substr( (string) preg_replace( '/[^A-Za-z0-9_.\-]/', '', $value ), 0, 50 );
+		return '' !== $clean ? $clean : '[redacted]';
+	}
+
+	/** 寫外掛記錄（channel paynow_shipping）；核心沒有記錄工具或寫入失敗都不影響物流結果。 */
+	private static function write_log( string $level, string $message, array $context ): void {
 		try {
-			if ( [] === $this->last_http || ! class_exists( YSLogger::class ) ) { return; }
-			$account = is_string( $params['user_account'] ?? null ) ? $params['user_account'] : '';
-			$secrets = self::diagnostic_secrets( $params, $encrypted );
-			$empty = [];
-			foreach ( $params as $field => $value ) { if ( is_string( $field ) && '' === $value ) { $empty[] = $field; } }
-			$context = [
-				'reason' => $reason, 'order_id' => (int) ( $order_data['order_id'] ?? 0 ), 'order_no' => self::text( $params['OrderNo'] ?? '' ),
-				'service' => self::text( $params['Logistic_service'] ?? '' ), 'deliver_mode' => self::text( $params['DeliverMode'] ?? '' ),
-				'user_account_tail' => self::account_tail( $account ), 'empty_fields' => $empty,
-			];
-			if ( isset( $this->last_http['transport_error'] ) ) {
-				$error = $this->last_http['transport_error'];
-				$context['transport_code'] = self::diagnostic_text( method_exists( $error, 'get_error_code' ) ? (string) $error->get_error_code() : '', $secrets, $account, 60, $encrypted );
-				$context['transport_message'] = self::diagnostic_text( method_exists( $error, 'get_error_message' ) ? (string) $error->get_error_message() : '', $secrets, $account, 200, $encrypted );
-			} else {
-				$body = is_string( $this->last_http['body'] ?? null ) ? $this->last_http['body'] : '';
-				$context['http_status'] = (int) ( $this->last_http['http_status'] ?? 0 );
-				$context['content_type'] = substr( (string) preg_replace( '/[^\x20-\x7E]/', '', (string) ( $this->last_http['content_type'] ?? '' ) ), 0, 100 );
-				$context['body_length'] = strlen( $body );
-				if ( null === $data ) {
-					// 整段回應能解成 JSON 字串時，用解開後的字串（裡面的 \uXXXX、\/ 都已還原）。
-					$decoded = json_decode( $body );
-					$context['body_excerpt'] = self::diagnostic_text( is_string( $decoded ) ? $decoded : $body, $secrets, $account, 200, $encrypted );
-				} else {
-					$fields = array_change_key_case( $data, CASE_LOWER );
-					foreach ( [ 'paynow_status' => 'status', 'paynow_error_code' => 'errorcode', 'paynow_error_msg' => 'errormsg', 'paynow_return_msg' => 'returnmsg' ] as $key => $field ) {
-						if ( is_scalar( $fields[ $field ] ?? null ) ) { $context[ $key ] = self::diagnostic_text( (string) $fields[ $field ], $secrets, $account, 200, $encrypted ); }
-					}
-					$context['response_fields'] = array_slice( array_values( array_filter( array_keys( $data ), static fn( $field ) => is_string( $field ) && 1 === preg_match( '/^[A-Za-z0-9_]{1,40}$/D', $field ) ) ), 0, 30 );
-					// 四種編號只記有沒有值（true／false），不記值。
-					$context['numbers_present'] = self::provider_numbers_present( $data );
-				}
-			}
-			YSLogger::error( 'paynow_shipping', 'PayNow 建立物流單沒有確認成功，已記下回應摘要。', $context );
+			if ( class_exists( YSLogger::class ) && in_array( $level, [ 'info', 'warning', 'error' ], true ) ) { YSLogger::$level( 'paynow_shipping', $message, $context ); }
 		} catch ( \Throwable $e ) {
 			unset( $e );
 		}
@@ -360,11 +793,8 @@ class YSPaynowShippingRequester {
 
 	/** 去機密後的單行文字：拿掉 HTML 與控制字元，遮掉密碼、密文（含 8 字以上的片段）、PassCode、個資，會員帳號只留末 2 碼，最多 $limit 字。 */
 	private static function diagnostic_text( string $text, #[\SensitiveParameter] array $secrets, #[\SensitiveParameter] string $account, int $limit = 200, #[\SensitiveParameter] string $cipher = '' ): string {
-		// 先還原 %XX、JSON 的 \/ 與 \uXXXX，被切開或被跳脫的密文、個資才會變回原樣，下面才遮得到。
-		$text = self::unescape_unicode( str_replace( '\\/', '/', rawurldecode( $text ) ) );
-		$text = function_exists( 'mb_scrub' ) ? mb_scrub( $text, 'UTF-8' ) : (string) preg_replace( '/[^\x09\x0A\x0D\x20-\x7E]/', '?', $text );
-		$text = (string) preg_replace( '#<(script|style)\b[^>]*>.*?</\1\s*>#is', ' ', $text );
-		$text = html_entity_decode( strip_tags( $text ), ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+		// 先還原 %XX、JSON 的 \/ 與 \uXXXX、HTML 實體，被切開或被跳脫的密文、個資才會變回原樣，下面才遮得到（判定也用同一份還原）。
+		$text = self::decoded_text( $text );
 		$text = (string) preg_replace( '/[\p{Cc}\p{Cf}]+/u', ' ', $text );
 		usort( $secrets, static fn( $a, $b ) => strlen( (string) $b ) <=> strlen( (string) $a ) );
 		foreach ( $secrets as $secret ) {

@@ -24,6 +24,9 @@ final class YSPaynowStatusCallback {
 	public const ACTION = 'paynow_shipping_status';
 	public const METHODS = [ 'ys_ec_paynow_ship_711', 'ys_ec_paynow_ship_family', 'ys_ec_paynow_ship_hilife', 'ys_ec_paynow_ship_tcat' ];
 	public const FIELDS = [ 'orderno', 'OriginOrderno', 'PayNowLogisticCode', 'Detail_Status_Description', 'paymentno', 'StoreDate', 'StoreTime', 'LogisticNumber' ];
+	public const PAYMENT_METHODS = [ 'ys_ec_paynow_ship_711' => '01', 'ys_ec_paynow_ship_family' => '03', 'ys_ec_paynow_ship_hilife' => '05', 'ys_ec_paynow_ship_tcat' => '36' ];
+	public const PAYMENT_RECEIPT_VERSION = 'paynow-paymentno-v1';
+	public const PAYMENT_RECEIPT_KEYS = [ 'label_id', 'orderno', 'OriginOrderno', 'PayNowLogisticCode', 'Detail_Status_Description', 'paymentno', 'StoreDate', 'StoreTime', 'receipt_version', 'vendor_logistic_number_present', 'vendor_optional_fields_mask', 'binding_provenance', 'bound_provider', 'bound_shipping_method', 'bound_logistics_subtype', 'bound_merchant_trade_no', 'bound_provider_trade_no', 'bound_paymentno' ];
 
 	public static function handle( \WP_REST_Request $request ): \WP_REST_Response {
 		if ( ! Plugin::is_callback_processing_enabled() ) {
@@ -35,12 +38,25 @@ final class YSPaynowStatusCallback {
 		$token  = $query['token'] ?? null;
 		$stored = YSPaynowCredentials::status_token();
 		if ( ! is_string( $token ) || '' === $stored || '' === $token || ! hash_equals( $stored, $token ) ) {
-			YSLogger::warning( 'paynow_shipping', 'PayNow 貨態通知驗證失敗。' );
+			if ( null !== Plugin::check_failed_callback_verification( 'paynow_status_callback' ) ) { return self::reply( 429 ); }
+			if ( null === $token || '' === $token ) {
+				$reason = 'token_missing';
+			} elseif ( ! is_string( $token ) ) {
+				$reason = 'invalid_type';
+			} elseif ( '' === $stored ) {
+				$reason = 'token_not_configured';
+			} else {
+				$reason = 'token_mismatch';
+			}
+			YSLogger::warning( 'paynow_shipping', 'PayNow 貨態通知驗證失敗。', [ 'stage' => 'query_token', 'reason' => $reason ] );
 			return self::reply( 403 );
 		}
 
-		$fields = self::fields( $request );
-		if ( null === $fields || '' === $fields['orderno'] || '' === $fields['LogisticNumber'] || '' === $fields['PayNowLogisticCode'] ) {
+		$shape = null;
+		$fields = self::fields( $request, $shape );
+		$payment_bound = is_array( $shape ) && false === $shape['logistic_number_present'];
+		if ( null === $fields || '' === $fields['orderno'] || ( ! $payment_bound && '' === $fields['LogisticNumber'] ) || '' === $fields['PayNowLogisticCode'] ) {
+			YSLogger::warning( 'paynow_shipping', 'PayNow 貨態通知欄位不完整或格式不符。', [ 'stage' => 'payload_validation', 'reason' => 'required_fields_missing_or_invalid' ] );
 			return self::reply( 400 );
 		}
 		// 不記錄完整網址、token、API 密碼或原始請求。
@@ -51,6 +67,8 @@ final class YSPaynowStatusCallback {
 
 		global $wpdb;
 		$db = $wpdb;
+		$completion_service = '\YangSheep\Ecommerce\Services\Shipping\YSShippingDeliveryCompletion';
+		$completion_scope = class_exists( $completion_service ) ? $completion_service::capture_source_scope( $db ) : null;
 		$tx = null;
 		try {
 			$prefix = is_object( $db ) ? (string) ( $db->prefix ?? '' ) . YS_ECOMMERCE_TABLE_PREFIX : '';
@@ -72,18 +90,33 @@ final class YSPaynowStatusCallback {
 			$orders = $prefix . 'orders';
 			$labels = $prefix . 'shipping_labels';
 			$logs   = $prefix . 'order_logs';
-			if ( ! self::schema_ready( $tx, $orders, $labels, $logs ) ) {
+			if ( ! self::schema_ready( $tx, $orders, $labels, $logs, $payment_bound ) ) {
 				throw new \RuntimeException( 'schema_unavailable' );
 			}
 
-			$lookup = self::read( $tx, "SELECT /* paynow_label_lookup */ * FROM `{$labels}` WHERE provider = 'paynow' AND CAST(merchant_trade_no AS BINARY) = CAST(? AS BINARY) AND CAST(provider_trade_no AS BINARY) = CAST(? AS BINARY) LIMIT 2", 'ss', [ $fields['orderno'], $fields['LogisticNumber'] ] );
+			// C2C 2.5 貨態欄表沒有 LogisticNumber。只有原 body 真正缺這個鍵時，才核對已落盤的雙編號；不先篩掉取消單或空供方編號來製造唯一性。
+			$lookup = $payment_bound
+				? self::read( $tx, "SELECT /* paynow_paymentno_lookup */ * FROM `{$labels}` WHERE provider = 'paynow' AND CAST(merchant_trade_no AS BINARY) = CAST(? AS BINARY) AND CAST(cvs_payment_no AS BINARY) = CAST(? AS BINARY) LIMIT 2", 'ss', [ $fields['orderno'], $fields['paymentno'] ] )
+				: self::read( $tx, "SELECT /* paynow_label_lookup */ * FROM `{$labels}` WHERE provider = 'paynow' AND CAST(merchant_trade_no AS BINARY) = CAST(? AS BINARY) AND CAST(provider_trade_no AS BINARY) = CAST(? AS BINARY) LIMIT 2", 'ss', [ $fields['orderno'], $fields['LogisticNumber'] ] );
 			if ( 1 !== count( $lookup ) ) {
-				$tx->rollback();
+				// 沒有物流單：可能是核心已經放掉的那次建單（店家按「重新建立物流單」或物流商明確拒絕，沒有物流單）。
+				// 讀取失敗會丟例外走 503，不會回 200；沒有建單紀錄表的舊核心照舊 403。
+				$attempt = ! $payment_bound && 0 === count( $lookup ) ? self::released_attempt( $tx, $prefix . 'shipping_label_attempts', $fields['orderno'] ) : null;
+				// 交易確定收掉才寫記錄（記錄走同一個資料庫連線）。
+				if ( empty( $tx->rollback()->success ) ) { return self::reply( 403 ); }
+				if ( null !== $attempt ) {
+					self::log_unapplied( 'info', 'released_attempt', __( 'PayNow 貨態通知的訂單編號是這張訂單已經放掉、沒有物流單的那次建單，只記錄，不更新訂單與目前的物流單。', 'ys-cart-paynow' ), $fields, (int) ( $attempt['order_id'] ?? 0 ), '' );
+					return self::reply( 200 );
+				}
+				self::log_unapplied( 'warning', 'unknown_label', __( 'PayNow 貨態通知找不到對應的物流單，沒有更新任何訂單。', 'ys-cart-paynow' ), $fields, 0, '' );
 				return self::reply( 403 );
+			}
+			if ( $payment_bound && ! self::payment_label( $lookup[0], $fields ) ) {
+				return self::reply( ! empty( $tx->rollback()->success ) ? 403 : 503 );
 			}
 			$order_id = (int) $lookup[0]['order_id'];
 			$order_rows = self::read( $tx, "SELECT /* paynow_order_lock */ id, shipping_provider, shipping_method_id, shipping_status, shipping_status_detail, tracking_number FROM `{$orders}` WHERE id = ? FOR UPDATE", 'i', [ $order_id ] );
-			$facts = array_merge( [ 'label_id' => (string) $lookup[0]['id'] ], $fields );
+			$facts = $payment_bound ? self::payment_facts( $fields, $lookup[0], $shape['optional_mask'] ) : array_merge( [ 'label_id' => (string) $lookup[0]['id'] ], $fields );
 			$meta  = self::encode( $facts );
 			$key   = hash( 'sha256', $meta );
 			$seen  = self::receipt( $tx, $logs, $order_id, $key );
@@ -97,13 +130,21 @@ final class YSPaynowStatusCallback {
 				if ( [] !== $order_rows && method_exists( YSShippingPipelineService::class, 'recover_pending_hook' ) ) {
 					YSShippingPipelineService::recover_pending_hook( $order_id, $key, true );
 				}
+				self::resume_completion( $order_id, $key, $db, $completion_scope );
 				return self::reply( 200 );
 			}
-			$label_rows = self::read( $tx, "SELECT /* paynow_label_lock */ * FROM `{$labels}` WHERE order_id = ? AND is_cancelled = 0 AND status <> 'cancelled' ORDER BY id DESC LIMIT 1 FOR UPDATE", 'i', [ $order_id ] );
+			// 與核心相同：建立時間優先、同時間以 id 決勝，NULL 視為最舊。
+			$label_rows = self::read( $tx, "SELECT /* paynow_label_lock */ * FROM `{$labels}` WHERE order_id = ? AND is_cancelled = 0 AND status <> 'cancelled' ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE", 'i', [ $order_id ] );
 			$order = $order_rows[0] ?? null;
 			$label = $label_rows[0] ?? null;
-			if ( ! is_array( $order ) || ! is_array( $label ) || ! self::bound( $order, $label, $lookup[0], $fields ) ) {
-				$tx->rollback();
+			if ( ! is_array( $order ) || ! is_array( $label ) || ! self::bound( $order, $label, $lookup[0], $fields, $payment_bound ) ) {
+				// 物流重新建立＝放掉舊單：已取消或已被新物流單取代的舊單，回呼只記錄、回 OK，不改訂單、不改目前的物流單。
+				$released = self::released( $lookup[0], $label );
+				if ( empty( $tx->rollback()->success ) ) { return self::reply( 403 ); }
+				if ( $released ) {
+					self::log_unapplied( 'info', 'released_label', __( 'PayNow 貨態通知是已取消或已重新建立的舊物流單，只記錄，不更新訂單與目前的物流單。', 'ys-cart-paynow' ), $fields, $order_id, is_array( $label ) ? (string) ( $label['merchant_trade_no'] ?? '' ) : '' );
+					return self::reply( 200 );
+				}
 				return self::reply( 403 );
 			}
 
@@ -134,11 +175,12 @@ final class YSPaynowStatusCallback {
 				}
 				$detail['pipeline']   = $target;
 				$detail['updated_at'] = $now;
-				$detail['paynow_last'] = $fields;
+				$detail['paynow_last'] = $payment_bound ? $facts : $fields;
 				$encoded = self::encode( $detail );
 				$tracking = '' !== $fields['paymentno'] ? $fields['paymentno'] : (string) ( $order['tracking_number'] ?? '' );
 				// 狀態與原 detail 必須同時吻合；最新有效物流單亦必須仍是同一張。
-				$sql = "UPDATE /* paynow_order_cas */ `{$orders}` SET shipping_status = ?, shipping_status_detail = ?, shipping_updated_at = ?, tracking_number = ? WHERE id = ? AND CAST(`shipping_status` AS BINARY) <=> CAST(? AS BINARY) AND CAST(`shipping_status_detail` AS BINARY) <=> CAST(? AS BINARY) AND CAST(shipping_method_id AS BINARY) = CAST(? AS BINARY) AND CAST(shipping_provider AS BINARY) <=> CAST(? AS BINARY) AND NOT EXISTS (SELECT 1 FROM `{$labels}` newer WHERE newer.order_id = ? AND newer.id > ? AND newer.is_cancelled = 0 AND newer.status <> 'cancelled')";
+				// CAS 的目前單判斷沿用相同日期／id 順序，避免只改 SELECT 後仍被較大 id 的舊單擋住。
+				$sql = "UPDATE /* paynow_order_cas */ `{$orders}` SET shipping_status = ?, shipping_status_detail = ?, shipping_updated_at = ?, tracking_number = ? WHERE id = ? AND CAST(`shipping_status` AS BINARY) <=> CAST(? AS BINARY) AND CAST(`shipping_status_detail` AS BINARY) <=> CAST(? AS BINARY) AND CAST(shipping_method_id AS BINARY) = CAST(? AS BINARY) AND CAST(shipping_provider AS BINARY) <=> CAST(? AS BINARY) AND NOT EXISTS (SELECT 1 FROM `{$labels}` newer_label INNER JOIN `{$labels}` current_label ON current_label.order_id = newer_label.order_id WHERE newer_label.order_id = ? AND current_label.id = ? AND newer_label.is_cancelled = 0 AND newer_label.status <> 'cancelled' AND ((newer_label.created_at IS NOT NULL AND current_label.created_at IS NULL) OR newer_label.created_at > current_label.created_at OR (newer_label.created_at <=> current_label.created_at AND newer_label.id > current_label.id)))";
 				self::write( $tx, $sql, 'ssssissssii', [ $target, $encoded, $now, $tracking, $order_id, $raw, $detail_raw, $order['shipping_method_id'], $order['shipping_provider'] ?? null, $order_id, (int) $label['id'] ] );
 				$label_status = match ( $target ) {
 					YSShippingPipelineState::PREPARING => 'label_created',
@@ -146,11 +188,18 @@ final class YSPaynowStatusCallback {
 					default => $target,
 				};
 				$label_sql = "UPDATE /* paynow_label_cas */ `{$labels}` SET status = ?, status_code = ?, status_detail = ?, tracking_number = ?, status_updated_at = ?, updated_at = ? WHERE id = ? AND order_id = ? AND provider = 'paynow' AND CAST(merchant_trade_no AS BINARY) = CAST(? AS BINARY) AND CAST(provider_trade_no AS BINARY) = CAST(? AS BINARY) AND CAST(status AS BINARY) = CAST(? AS BINARY) AND is_cancelled = 0";
-				self::write( $tx, $label_sql, 'ssssssiisss', [ $label_status, $fields['PayNowLogisticCode'], $meta, $tracking, $now, $now, (int) $label['id'], $order_id, $fields['orderno'], $fields['LogisticNumber'], $label['status'] ] );
+				$label_values = [ $label_status, $fields['PayNowLogisticCode'], $meta, $tracking, $now, $now, (int) $label['id'], $order_id, $fields['orderno'], $payment_bound ? $facts['bound_provider_trade_no'] : $fields['LogisticNumber'], $label['status'] ];
+				$label_types = 'ssssssiisss';
+				if ( $payment_bound ) {
+					$label_sql .= ' AND CAST(shipping_method AS BINARY) = CAST(? AS BINARY) AND CAST(logistics_subtype AS BINARY) = CAST(? AS BINARY) AND CAST(cvs_payment_no AS BINARY) = CAST(? AS BINARY)';
+					array_push( $label_values, $facts['bound_shipping_method'], $facts['bound_logistics_subtype'], $facts['bound_paymentno'] );
+					$label_types .= 'sss';
+				}
+				self::write( $tx, $label_sql, $label_types, $label_values );
 				$after = self::read( $tx, "SELECT /* paynow_order_read */ shipping_status, shipping_status_detail, tracking_number FROM `{$orders}` WHERE id = ?", 'i', [ $order_id ] );
 				$label_after = self::read( $tx, "SELECT /* paynow_label_read */ * FROM `{$labels}` WHERE id = ? AND order_id = ?", 'ii', [ (int) $label['id'], $order_id ] );
 				if ( 1 !== count( $after ) || $target !== ( $after[0]['shipping_status'] ?? null ) || $encoded !== ( $after[0]['shipping_status_detail'] ?? null ) || $tracking !== ( $after[0]['tracking_number'] ?? null )
-					|| 1 !== count( $label_after ) || ! self::bound( $order, $label_after[0], $label, $fields ) || $label_status !== ( $label_after[0]['status'] ?? null ) || $fields['PayNowLogisticCode'] !== ( $label_after[0]['status_code'] ?? null ) || $meta !== ( $label_after[0]['status_detail'] ?? null ) || $tracking !== ( $label_after[0]['tracking_number'] ?? null ) ) {
+					|| 1 !== count( $label_after ) || ! self::bound( $order, $label_after[0], $label, $fields, $payment_bound ) || $label_status !== ( $label_after[0]['status'] ?? null ) || $fields['PayNowLogisticCode'] !== ( $label_after[0]['status_code'] ?? null ) || $meta !== ( $label_after[0]['status_detail'] ?? null ) || $tracking !== ( $label_after[0]['tracking_number'] ?? null ) ) {
 					throw new \RuntimeException( 'projection_unproven' );
 				}
 			}
@@ -169,6 +218,9 @@ final class YSPaynowStatusCallback {
 			if ( [] !== $hook ) {
 				YSShippingPipelineService::publish_advance_hook( $hook );
 			}
+			if ( [] === $hook || class_exists( '\YangSheep\Ecommerce\Services\Shipping\YSShippingDeliveryCompletion' ) ) {
+				self::resume_completion( $order_id, $key, $db, $completion_scope );
+			}
 			return self::reply( 200 );
 		} catch ( \Throwable $error ) {
 			unset( $error );
@@ -176,13 +228,20 @@ final class YSPaynowStatusCallback {
 				$tx->rollback();
 			}
 			// 原 session 可能已失權或 rollback 未能證實；不能再透過 wpdb 寫日誌。
-			error_log( '[YS-EC] [warning] [paynow_shipping] PayNow 貨態通知尚未能確認持久寫入，請供應商重送。' );
+			error_log( '[YS-EC] [warning] [paynow_shipping] PayNow 貨態通知這次沒有處理完成，已回覆 503 讓 PayNow 重送。' );
 			return self::reply( 503 );
 		}
 	}
 
+	/** 已提交收據的觀察可續辦完成訂單；同狀態回傳不偽造 pipeline 轉換，重送也不重做狀態效果。 */
+	private static function resume_completion( int $order_id, string $event_id, object $verified_db, ?array $source_scope ): void {
+		if ( class_exists( YSPaynowPickupCompletion::class ) ) {
+			YSPaynowPickupCompletion::observe_committed_callback( $order_id, $event_id, $verified_db, $source_scope );
+		}
+	}
+
 	/** @return array<string,string>|null */
-	private static function fields( \WP_REST_Request $request ): ?array {
+	private static function fields( \WP_REST_Request $request, ?array &$shape = null ): ?array {
 		if ( strlen( $request->get_body() ) > 65536 ) {
 			return null;
 		}
@@ -196,6 +255,15 @@ final class YSPaynowStatusCallback {
 		}
 		if ( ! is_array( $input ) ) {
 			return null;
+		}
+		$shape = [ 'logistic_number_present' => array_key_exists( 'LogisticNumber', $input ), 'optional_mask' => ( array_key_exists( 'StoreDate', $input ) ? 1 : 0 ) | ( array_key_exists( 'StoreTime', $input ) ? 2 : 0 ) ];
+		if ( ! $shape['logistic_number_present'] ) {
+			foreach ( [ 'orderno', 'OriginOrderno', 'PayNowLogisticCode', 'Detail_Status_Description', 'paymentno' ] as $required ) {
+				if ( ! array_key_exists( $required, $input ) || ! is_string( $input[ $required ] ) ) { return null; }
+			}
+			foreach ( [ 'orderno', 'PayNowLogisticCode', 'paymentno' ] as $identity ) {
+				if ( '' === $input[ $identity ] || sanitize_text_field( $input[ $identity ] ) !== $input[ $identity ] ) { return null; }
+			}
 		}
 		$fields = [];
 		foreach ( self::FIELDS as $key ) {
@@ -225,7 +293,7 @@ final class YSPaynowStatusCallback {
 		return [] === $parsed ? null : $parsed;
 	}
 
-	private static function schema_ready( $tx, string $orders, string $labels, string $logs ): bool {
+	private static function schema_ready( $tx, string $orders, string $labels, string $logs, bool $payment_bound = false ): bool {
 		$rows = self::read( $tx, 'SELECT /* paynow_schema */ TABLE_NAME, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (?, ?, ?)', 'sss', [ $orders, $labels, $logs ] );
 		$found = [];
 		foreach ( $rows as $row ) {
@@ -241,10 +309,21 @@ final class YSPaynowStatusCallback {
 			return false;
 		}
 		$indexes = self::read( $tx, "SELECT /* paynow_unique */ NON_UNIQUE, GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX SEPARATOR ',') AS columns_list FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = 'uk_order_event_idempotency' GROUP BY INDEX_NAME, NON_UNIQUE HAVING COUNT(*) = 3 AND SUM(SUB_PART IS NOT NULL) = 0", 's', [ $logs ] );
-		return 1 === count( $indexes ) && '0' === (string) ( $indexes[0]['NON_UNIQUE'] ?? '' ) && 'order_id,action,idempotency_key' === ( $indexes[0]['columns_list'] ?? '' );
+		if ( 1 !== count( $indexes ) || '0' !== (string) ( $indexes[0]['NON_UNIQUE'] ?? '' ) || 'order_id,action,idempotency_key' !== ( $indexes[0]['columns_list'] ?? '' ) ) { return false; }
+		if ( $payment_bound ) {
+			$columns = self::read( $tx, "SELECT /* paynow_paymentno_columns */ COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = 'cvs_payment_no'", 's', [ $labels ] );
+			return 1 === count( $columns ) && 'cvs_payment_no' === ( $columns[0]['COLUMN_NAME'] ?? null );
+		}
+		return true;
 	}
 
-	private static function bound( array $order, array $label, array $expected, array $fields ): bool {
+	private static function bound( array $order, array $label, array $expected, array $fields, bool $payment_bound = false ): bool {
+		if ( $payment_bound ) {
+			if ( ! self::payment_label( $label, $fields ) ) { return false; }
+			foreach ( [ 'provider', 'shipping_method', 'logistics_subtype', 'merchant_trade_no', 'provider_trade_no', 'cvs_payment_no' ] as $field ) {
+				if ( ( $label[ $field ] ?? null ) !== ( $expected[ $field ] ?? null ) ) { return false; }
+			}
+		}
 		return (string) ( $label['id'] ?? '' ) === (string) ( $expected['id'] ?? '' )
 			&& (string) ( $label['order_id'] ?? '' ) === (string) ( $order['id'] ?? '' )
 			&& 'paynow' === ( $label['provider'] ?? '' )
@@ -253,7 +332,59 @@ final class YSPaynowStatusCallback {
 			&& in_array( $order['shipping_provider'] ?? '', [ '', null, 'paynow' ], true )
 			&& '0' === (string) ( $label['is_cancelled'] ?? '' ) && 'cancelled' !== ( $label['status'] ?? '' )
 			&& $fields['orderno'] === ( $label['merchant_trade_no'] ?? null )
-			&& $fields['LogisticNumber'] === ( $label['provider_trade_no'] ?? null );
+			&& ( $payment_bound || $fields['LogisticNumber'] === ( $label['provider_trade_no'] ?? null ) );
+	}
+
+	/** Stored identities are server evidence, never inserted into the vendor LogisticNumber field. */
+	private static function payment_label( array $label, array $fields ): bool {
+		$method = $label['shipping_method'] ?? null;
+		return is_string( $method ) && isset( self::PAYMENT_METHODS[ $method ] )
+			&& self::PAYMENT_METHODS[ $method ] === ( $label['logistics_subtype'] ?? null )
+			&& 'paynow' === ( $label['provider'] ?? null )
+			&& is_string( $label['provider_trade_no'] ?? null ) && '' !== $label['provider_trade_no'] && strlen( $label['provider_trade_no'] ) <= 100
+			&& sanitize_text_field( $label['provider_trade_no'] ) === $label['provider_trade_no']
+			&& $fields['orderno'] === ( $label['merchant_trade_no'] ?? null )
+			&& $fields['paymentno'] === ( $label['cvs_payment_no'] ?? null )
+			&& is_string( $label['id'] ?? null ) && ctype_digit( $label['id'] ) && (int) $label['id'] > 0;
+	}
+
+	private static function payment_facts( array $fields, array $label, int $optional_mask ): array {
+		return [ 'label_id' => $label['id'], 'orderno' => $fields['orderno'], 'OriginOrderno' => $fields['OriginOrderno'], 'PayNowLogisticCode' => $fields['PayNowLogisticCode'], 'Detail_Status_Description' => $fields['Detail_Status_Description'], 'paymentno' => $fields['paymentno'], 'StoreDate' => $fields['StoreDate'], 'StoreTime' => $fields['StoreTime'], 'receipt_version' => self::PAYMENT_RECEIPT_VERSION, 'vendor_logistic_number_present' => false, 'vendor_optional_fields_mask' => $optional_mask, 'binding_provenance' => 'stored_cvs_payment_no', 'bound_provider' => 'paynow', 'bound_shipping_method' => $label['shipping_method'], 'bound_logistics_subtype' => $label['logistics_subtype'], 'bound_merchant_trade_no' => $label['merchant_trade_no'], 'bound_provider_trade_no' => $label['provider_trade_no'], 'bound_paymentno' => $label['cvs_payment_no'] ];
+	}
+
+	/** 回呼的物流單（用 orderno＋LogisticNumber 找到的那張）已取消，或這張訂單目前的物流單已經是另一張。 */
+	private static function released( array $callback_label, $active_label ): bool {
+		if ( '0' !== (string) ( $callback_label['is_cancelled'] ?? '' ) || 'cancelled' === ( $callback_label['status'] ?? '' ) ) { return true; }
+		return ! is_array( $active_label ) || (string) ( $active_label['id'] ?? '' ) !== (string) ( $callback_label['id'] ?? '' );
+	}
+
+	/**
+	 * 回呼的訂單編號在核心建單紀錄表（shipping_label_attempts）裡，最新一列是不是已經放掉的建單：
+	 * provider 是 paynow、編號逐位元組相等的最新一列，state 是 terminal_failed、label_id 空或不大於 0、物流方式是 PayNow 四種之一。
+	 * 條件同核心 PayUni 物流通知的判斷。只讀不鎖、不寫。是就回傳那一列，否則回 null；沒有這張表（舊核心）回 null。讀取失敗丟例外。
+	 */
+	private static function released_attempt( $tx, string $table, string $merchant_trade_no ): ?array {
+		if ( [] === self::read( $tx, 'SELECT /* paynow_attempts_schema */ TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?', 's', [ $table ] ) ) {
+			return null;
+		}
+		$rows = self::read( $tx, "SELECT /* paynow_released_attempt */ order_id, state, label_id, shipping_method FROM `{$table}` WHERE provider = 'paynow' AND CAST(merchant_trade_no AS BINARY) = CAST(? AS BINARY) ORDER BY id DESC LIMIT 1", 's', [ $merchant_trade_no ] );
+		$row  = $rows[0] ?? null;
+		if ( ! is_array( $row ) || 'terminal_failed' !== ( $row['state'] ?? null ) || ! in_array( $row['shipping_method'] ?? null, self::METHODS, true ) ) {
+			return null;
+		}
+		$label_id = $row['label_id'] ?? null;
+		return null === $label_id || ( is_numeric( $label_id ) && (int) $label_id <= 0 ) ? $row : null;
+	}
+
+	/** 沒有套用的回呼寫一筆外掛記錄：訂單編號、物流單號、物流代碼與狀態文字（回呼欄位沒有個資；不記網址與 token）。 */
+	private static function log_unapplied( string $level, string $outcome, string $message, array $fields, int $order_id, string $active_order_no ): void {
+		try {
+			$context = [ 'event' => 'status_callback', 'outcome' => $outcome, 'order_id' => $order_id, 'order_no' => $fields['orderno'], 'logistic_number' => $fields['LogisticNumber'], 'paynow_logistic_code' => $fields['PayNowLogisticCode'], 'status_text' => function_exists( 'mb_substr' ) ? mb_substr( $fields['Detail_Status_Description'], 0, 200, 'UTF-8' ) : substr( $fields['Detail_Status_Description'], 0, 200 ) ];
+			if ( '' !== $active_order_no ) { $context['active_order_no'] = $active_order_no; }
+			if ( 'info' === $level ) { YSLogger::info( 'paynow_shipping', $message, $context ); } else { YSLogger::warning( 'paynow_shipping', $message, $context ); }
+		} catch ( \Throwable $e ) {
+			unset( $e );
+		}
 	}
 
 	private static function receipt( $tx, string $table, int $order_id, string $key ): array {

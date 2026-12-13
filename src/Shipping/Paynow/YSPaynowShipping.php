@@ -34,6 +34,11 @@ abstract class YSPaynowShipping implements YSShippingInterface {
 		return $this->service_code;
 	}
 
+	/** 可選的後台作廢能力；不更動核心物流 interface。實際送出仍由 requester 重新核對。 */
+	public function get_label_cancellation_capability(): array {
+		return YSPaynowShippingRequester::cancellation_capability( $this->get_service_code() );
+	}
+
 	public function is_enabled(): bool {
 		if ( class_exists( '\YangSheep\Ecommerce\Core\Provider\YSProviderLifecycleState' ) ) {
 			return \YangSheep\Ecommerce\Core\Provider\YSProviderLifecycleState::is_method_enabled( 'shipping', $this->id, Plugin::manifest() );
@@ -141,6 +146,11 @@ abstract class YSPaynowShipping implements YSShippingInterface {
 	protected function calculate_subtotal( array $cart_items ): float {
 		$subtotal = 0.0;
 		foreach ( $cart_items as $item ) {
+			// 核心結帳與物流卡片會用 line_total 傳入已核算的小計；這是整列金額，不能再乘數量。
+			if ( isset( $item['line_total'] ) ) {
+				$subtotal += (float) $item['line_total'];
+				continue;
+			}
 			$price    = (float) ( $item['price'] ?? $item['unit_price'] ?? 0 );
 			$quantity = (int) ( $item['qty'] ?? $item['quantity'] ?? 1 );
 			$subtotal += $price * $quantity;

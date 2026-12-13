@@ -1,6 +1,4 @@
 /artifacts/
-/.codex/
-/.claude/
 *.log
 .DS_Store
 Thumbs.db

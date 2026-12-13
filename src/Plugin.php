@@ -12,6 +12,7 @@ use YangSheep\YSCartPaynow\Admin\PaynowSettings;
 use YangSheep\YSCartPaynow\Services\Shipping\Adapters\YSPaynowAdapter;
 use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowShipping;
 use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowCredentials;
+use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowFailureReason;
 use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowPickupCompletion;
 use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowStatusCallback;
 use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowShipping711;
@@ -51,11 +52,26 @@ final class Plugin {
 		add_action( 'ys_ec_register_storefront_routes', [ $this, 'register_storefront_routes' ] );
 		add_action( 'rest_api_init', [ $this, 'register_legacy_store_callback_route' ] );
 		add_filter( 'ys_ec_shipping_requester', [ $this, 'register_shipping_requester' ], 10, 2 );
+		add_filter( 'ys_ec_guest_email_required_shipping_methods', [ $this, 'email_required_shipping_methods' ], 10, 1 );
 		add_filter( 'ys_ec_before_create_shipment', [ $this, 'add_tcat_temperature_code' ], 10, 3 );
 		add_filter( 'ys_ec_shipping_carrier_adapter', [ $this, 'register_carrier_adapter' ], 10, 2 );
 		add_filter( 'ys_ec_shipping_provider_labels', [ $this, 'register_shipping_provider_label' ] );
 		// PayNow 取貨／配達完成（物流已落盤後）才用核心狀態 CAS 自動完成訂單；只認 PayNow 自己的回傳事件。
 		add_action( 'ys_ec_pipeline_state_advanced', [ YSPaynowPickupCompletion::class, 'handle' ], 10, 6 );
+		// 核心 3.0.2.1.3 起訂單頁顯示「上次建立物流單失敗：{原因}」；PayNow 的單從外掛記錄寫出 PayNow 回了什麼。舊核心沒有這個 filter，不會被呼叫。
+		add_filter( 'ys_ec_shipment_failure_reason', [ YSPaynowFailureReason::class, 'filter' ], 10, 3 );
+	}
+
+	/** 登記物流必填顧客 Email 的方式；保留其他外掛已登記的 ID。 */
+	public function email_required_shipping_methods( $methods ): array {
+		$methods = is_array( $methods ) ? $methods : [];
+		if ( ! $this->is_paynow_shipping_enabled() ) { return $methods; }
+		foreach ( self::SHIPPING_METHOD_IDS as $method_id ) {
+			if ( $this->is_paynow_method_enabled( $method_id ) && ! in_array( $method_id, $methods, true ) ) {
+				$methods[] = $method_id;
+			}
+		}
+		return $methods;
 	}
 
 	/**
@@ -154,7 +170,15 @@ final class Plugin {
 	/** 貨態回傳照參考實作不限 Content-Type（空清單＝核心不檢查型別，大小照查）；內容由 handler 依序解析。 */
 	public static function status_callback_permission( \WP_REST_Request $request ) { return self::callback_permission( $request, 'paynow_status_callback', [] ); }
 
+	/** Count only failed callback authentication; older cores retain their ordinary rejection. */
+	public static function check_failed_callback_verification( string $context ): ?\WP_Error {
+		if ( ! method_exists( YSInboundPermission::class, 'check_failed_verification' ) ) { return null; }
+		return YSInboundPermission::check_failed_verification( $context, [ 300, 60 ] );
+	}
+
 	private static function callback_permission( \WP_REST_Request $request, string $context, array $types ) {
+		// WordPress calls endpoint permissions with the original OPTIONS request to build Allow metadata.
+		if ( 'OPTIONS' === $request->get_method() ) { return true; }
 		if ( ! self::is_callback_processing_enabled() ) { return true; }
 		// Older core versions count every request in build(); use only shape checks there.
 		if ( method_exists( YSInboundPermission::class, 'check_failed_verification' ) ) {

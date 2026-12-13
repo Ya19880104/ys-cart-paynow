@@ -134,7 +134,7 @@ namespace {
 	check( 'complete data: preflight passes without sending or writing anything', null === $e && 0 === count( $GLOBALS['calls'] ) && [] === A::$events && [] === L::$events );
 	reset_world();
 	$e = preflight_of( new R( new S() ), input( [ 'receiver_email' => '' ] ) );
-	check( 'order without email: preflight still passes (receiver email is not required to ship)', null === $e && 0 === count( $GLOBALS['calls'] ) );
+	check( 'order without customer email: preflight rejects locally with the actionable customer-email message', $e instanceof \RuntimeException && '這張訂單沒有收件人 Email，PayNow 要求必填。請在訂單補上顧客 Email，再建立物流單' === $e->getMessage() && 0 === count( $GLOBALS['calls'] ) && [] === A::$events && [] === L::$events );
 
 	// ── 3. 送出前就能確定送不出去：preflight 丟例外，訊息是固定字串 ──
 	$cases = [
@@ -213,7 +213,8 @@ namespace {
 	foreach ( $numbers as $label => $override ) {
 		reset_world(); $GLOBALS['response'] = resp( array_replace( real_f(), $override ) );
 		[ $r, $n ] = create( input() );
-		check( 'F with ' . $label . ' stays indeterminate', indeterminate( $r ) && 1 === $n && str_contains( (string) ( $r['message'] ?? '' ), 'PayNow 後台' ) );
+		// 1.1.20：訊息只寫事實（回覆帶有哪個編號），不再叫店家到 PayNow 後台核對。
+		check( 'F with ' . $label . ' stays indeterminate', indeterminate( $r ) && 1 === $n && str_contains( (string) ( $r['message'] ?? '' ), '回覆帶有' ) && ! str_contains( (string) ( $r['message'] ?? '' ), 'PayNow 後台' ) );
 	}
 	foreach ( [ 'null' => null, 'blank' => '   ' ] as $label => $value ) {
 		reset_world(); $GLOBALS['response'] = resp( real_f( [ 'paymentno' => $value, 'validationno' => $value, 'ShipmentNo' => $value ] ) );
@@ -237,20 +238,20 @@ namespace {
 		check( 'F reason "' . $message . '" is still a definite rejection', definite( $r ) );
 	}
 
-	// ── 8. 訂單紀錄：結果未知的 F 要寫「請到 PayNow 後台核對」，明確拒絕照舊 ──
+	// ── 8. 訂單紀錄：結果未知的 F 只寫 PayNow 回覆的事實（1.1.20 起不再寫「請到 PayNow 後台核對」），明確拒絕照舊 ──
 	reset_world(); $GLOBALS['response'] = resp( real_f( [ 'paymentno' => 'P0001' ] ) );
 	create( input() );
 	$note = (string) ( A::$events[0][2]['message'] ?? '' );
-	check( 'indeterminate F: one order note with the reason and the PayNow check hint', 1 === count( A::$events ) && 6 === A::$events[0][0] && 'shipping_failed' === A::$events[0][1] && str_contains( $note, '會員額度不足' ) && str_contains( $note, HINT ) );
+	check( 'indeterminate F: one order note with the reason and the number PayNow returned, no check hint', 1 === count( A::$events ) && 6 === A::$events[0][0] && 'shipping_failed' === A::$events[0][1] && '建立物流單時 PayNow 回覆：會員額度不足（回覆帶有貨運編號 P0001）' === $note && ! str_contains( $note, HINT ) );
 	reset_world(); $GLOBALS['response'] = resp( [ 'Status' => 'F' ] );
 	create( input() );
 	$note = (string) ( A::$events[0][2]['message'] ?? '' );
-	check( 'F without a reason: order note says none was given and asks to check PayNow', 1 === count( A::$events ) && str_contains( $note, '未提供失敗原因' ) && str_contains( $note, HINT ) );
+	check( 'F without a reason: order note says none was given, no check hint', 1 === count( A::$events ) && '建立物流單時 PayNow 回覆失敗，沒有提供原因。' === $note && ! str_contains( $note, HINT ) );
 	reset_world(); $GLOBALS['response'] = resp( real_f() );
 	create( input() );
 	check( 'definite F: order note unchanged and without the check hint', 1 === count( A::$events ) && '建立物流單失敗：會員額度不足' === ( A::$events[0][2]['message'] ?? null ) );
 
-	// ── 9. 失敗摘要：四種編號只記有沒有值，不記值 ──
+	// ── 9. 失敗摘要：numbers_present 記四種編號有沒有值；1.1.20 起編號的值也記在 response（編號不是個資，記下才查得到 PayNow 回了哪一張） ──
 	$secret_numbers = [ 'LogisticNumber' => 'LNSECRET0001', 'paymentno' => 'PNSECRET0002', 'validationno' => 'VNSECRET0003', 'ShipmentNo' => 'SNSECRET0004' ];
 	reset_world(); $GLOBALS['response'] = resp( real_f() );
 	create( input() );
@@ -259,16 +260,16 @@ namespace {
 	create( input() );
 	check( 'F with every number filled: summary records all four as present', [ 'LogisticNumber' => true, 'paymentno' => true, 'validationno' => true, 'ShipmentNo' => true ] === ( log_ctx()['numbers_present'] ?? null ) );
 	$blob = (string) json_encode( L::$events, JSON_UNESCAPED_UNICODE );
-	check( 'F with every number filled: no number value is written to the log', 1 === count( L::$events ) && [] === array_filter( $secret_numbers, static fn( $v ) => str_contains( $blob, $v ) ) );
+	check( 'F with every number filled: each number value is recorded in the reply fields', 1 === count( L::$events ) && $secret_numbers === array_intersect_key( (array) ( log_ctx()['response'] ?? [] ), $secret_numbers ) );
 	reset_world(); $GLOBALS['response'] = resp( [ 'Status' => 'F', 'ErrorMsg' => 'x', 'PAYMENTNO' => 'PNSECRET0002', 'shipmentNO' => 'SNSECRET0004' ] );
 	create( input() );
 	check( 'summary matches number keys in any letter case', [ 'LogisticNumber' => false, 'paymentno' => true, 'validationno' => false, 'ShipmentNo' => true ] === ( log_ctx()['numbers_present'] ?? null ) );
 	reset_world(); $GLOBALS['response'] = resp( [ 'Status' => 'S', 'paymentno' => 'PNSECRET0002', 'validationno' => '  ' ] );
 	create( input() );
-	check( 'S without LogisticNumber: summary records which numbers came back', 'missing_logistic_number' === ( log_ctx()['reason'] ?? null ) && [ 'LogisticNumber' => false, 'paymentno' => true, 'validationno' => false, 'ShipmentNo' => false ] === ( log_ctx()['numbers_present'] ?? null ) && ! str_contains( (string) json_encode( L::$events ), 'PNSECRET0002' ) );
+	check( 'S without LogisticNumber: summary records which numbers came back', 'missing_logistic_number' === ( log_ctx()['reason'] ?? null ) && [ 'LogisticNumber' => false, 'paymentno' => true, 'validationno' => false, 'ShipmentNo' => false ] === ( log_ctx()['numbers_present'] ?? null ) && 'PNSECRET0002' === ( log_ctx()['response']['paymentno'] ?? null ) );
 	reset_world(); $GLOBALS['response'] = resp( [ 'Status' => 'S', 'LogisticNumber' => 'LNSECRET0001', 'orderno' => 'YSLOTHER000000000000' ] );
 	create( input() );
-	check( 'order number mismatch: summary records the LogisticNumber as present without its value', 'order_no_mismatch' === ( log_ctx()['reason'] ?? null ) && true === ( log_ctx()['numbers_present']['LogisticNumber'] ?? null ) && ! str_contains( (string) json_encode( L::$events ), 'LNSECRET0001' ) );
+	check( 'order number mismatch: summary records the LogisticNumber and the returned order number', 'order_no_mismatch' === ( log_ctx()['reason'] ?? null ) && true === ( log_ctx()['numbers_present']['LogisticNumber'] ?? null ) && 'LNSECRET0001' === ( log_ctx()['response']['LogisticNumber'] ?? null ) && 'YSLOTHER000000000000' === ( log_ctx()['response']['orderno'] ?? null ) );
 	reset_world(); $GLOBALS['response'] = resp( 'not json' );
 	create( input() );
 	check( 'non-JSON reply: no number flags are invented', 'non_json' === ( log_ctx()['reason'] ?? null ) && ! array_key_exists( 'numbers_present', log_ctx() ) );

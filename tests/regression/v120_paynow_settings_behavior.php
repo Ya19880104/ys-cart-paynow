@@ -85,7 +85,7 @@ namespace YangSheep\Ecommerce\Admin\Partials {
 		public static function row_open(array $a = []): void { echo '<div data-central="row">'; } public static function row_close(): void { echo '</div>'; }
 		public static function col_open(array $a = []): void { echo '<div>'; } public static function col_close(): void { echo '</div>'; }
 	}
-	final class YSAdminTextPartial { public static function render(array $a = []): void { if (($a['text'] ?? '') === '' && ($a['live'] ?? '') === '') { echo '<!-- text required -->'; return; } $tag = isset($a['href']) ? 'a' : ($a['tag'] ?? 'p'); echo '<' . $tag; foreach (['href', 'target', 'rel', 'id'] as $k) { if (isset($a[$k])) { echo ' ' . $k . '="' . \esc_attr($a[$k]) . '"'; } } if (isset($a['live'])) { echo ' aria-live="' . \esc_attr($a['live']) . '"'; } foreach (($a['attrs'] ?? []) as $k => $v) { echo ' ' . \esc_attr($k) . '="' . \esc_attr($v) . '"'; } echo '>' . \esc_html($a['text'] ?? '') . '</' . $tag . '>'; } }
+	final class YSAdminTextPartial { public static function render(array $a = []): void { if (($a['text'] ?? '') === '' && ($a['live'] ?? '') === '') { echo '<!-- text required -->'; return; } $tag = isset($a['href']) ? 'a' : ($a['tag'] ?? 'p'); echo '<' . $tag; foreach (['href', 'target', 'rel', 'id'] as $k) { if (isset($a[$k])) { echo ' ' . $k . '="' . \esc_attr($a[$k]) . '"'; } } if (isset($a['live'])) { echo ' aria-live="' . \esc_attr($a['live']) . '"'; } foreach (($a['attrs'] ?? []) as $k => $v) { echo ' ' . \esc_attr($k) . '="' . \esc_attr($v) . '"'; } foreach (['tone', 'size'] as $k) { if (isset($a[$k])) { echo ' data-text-' . $k . '="' . \esc_attr((string) $a[$k]) . '"'; } } echo '>' . \esc_html($a['text'] ?? '') . '</' . $tag . '>'; } }
 	final class YSAdminButtonPartial { public static function render(array $a = []): void { echo '<button data-central="button" type="' . \esc_attr($a['type'] ?? 'button') . '"'; if (isset($a['a11y']['aria_label'])) { echo ' aria-label="' . \esc_attr($a['a11y']['aria_label']) . '"'; } foreach (($a['attrs'] ?? []) as $k => $v) { echo ' ' . \esc_attr($k) . '="' . \esc_attr($v) . '"'; } echo '>' . \esc_html($a['label'] ?? '') . '</button>'; } }
 	final class YSAdminFieldPartial {
 		public static function open(array $a = []): void {
@@ -103,12 +103,17 @@ namespace {
 	$pass = 0; $failed = [];
 	function pn_check(string $label, bool $ok): void { global $pass, $failed; if ($ok) { ++$pass; echo '[PASS] ' . $label . "\n"; } else { $failed[] = $label; echo '[FAIL] ' . $label . "\n"; } }
 	function pn_render(): string { ob_start(); \YangSheep\YSCartPaynow\Admin\PaynowSettings::render_page(); return (string) ob_get_clean(); }
+	/** 1.1.20 起後台提示一律是一般說明文字：中央 Text 元件的灰色 13px 段落，不是帶色框的 Notice。 */
+	function pn_note(string $text, bool $live = false): string { return '<p' . ($live ? ' aria-live="polite"' : '') . ' data-text-tone="muted" data-text-size="13">' . esc_html($text) . '</p>'; }
+	$settings_source = (string) file_get_contents($root . '/src/Admin/PaynowSettings.php');
+	pn_check('settings page has no warning-tone notice or warning icon', !str_contains($settings_source, "'tone' => 'warning'") && !str_contains($settings_source, "'dashicon' => 'warning'"));
+	pn_check('the only notice left is the green save confirmation', 1 === substr_count($settings_source, 'YSAdminNoticePartial::render(') && str_contains($settings_source, "YSAdminNoticePartial::render( [ 'text' => __( '設定已儲存。', 'ys-cart-paynow' ), 'tone' => 'success'"));
 	$html = pn_render();
 	pn_check('only PayNow account and API password fields', str_contains($html, 'name="shipping_paynow_user_account"') && str_contains($html, 'name="shipping_paynow_apicode"'));
 	pn_check('legacy merchant and hashes removed from output', !preg_match('/name="shipping_paynow_(?:merchant_id|hash_key|hash_iv)"/', $html));
 	pn_check('missing credentials warning at top and credentials card', substr_count($html, '缺少：會員帳號、API 密碼') === 2 && substr_count($html, 'PayNow 物流不會出現在結帳頁') >= 2);
 	pn_check('missing warning before credentials card', strpos($html, '缺少：會員帳號、API 密碼') !== false && strpos($html, 'API 基本設定') !== false && strpos($html, '缺少：會員帳號、API 密碼') < strpos($html, 'API 基本設定'));
-	pn_check('missing warnings use central notices', substr_count($html, 'data-central="notice"') >= 2);
+	pn_check('missing credentials are plain muted text, not notices', 2 === substr_count($html, pn_note('缺少：會員帳號、API 密碼。PayNow 物流不會出現在結帳頁，請填妥後儲存。')) && !str_contains($html, 'data-central="notice"'));
 	pn_check('callback card separate from headless developer section', strpos($html, 'PayNow 後台要填的網址') < strpos($html, 'Headless 開發者'));
 	pn_check('store callback fixed route', str_contains($html, '/wp-json/ys-ecommerce/v1/paynow/store-callback'));
 	pn_check('status callback contains complete token', str_contains($html, '/wp-json/ys-ecommerce/v1/paynow/status-callback?token=' . str_repeat('t', 48)));
@@ -135,12 +140,14 @@ namespace {
 	pn_check('no native dialogs or network in copy glue', !preg_match('/\b(?:fetch|alert|prompt|confirm)\s*\(/', $html));
 	\YangSheep\Ecommerce\Core\Provider\YSProviderLifecycleState::$enabled = false; $GLOBALS['pn_settings']['paynow_enabled'] = '1'; $html = pn_render();
 	pn_check('core lifecycle disabled wins over legacy enabled key', str_contains($html, '供應商狀態:未啟用') && str_contains($html, 'PayNow 物流供應商尚未啟用'));
+	pn_check('provider-disabled hint is plain muted text, not a notice', str_contains($html, pn_note('PayNow 物流供應商尚未啟用；請至供應商管理啟用，再到物流設定開啟需要的通道。')) && !str_contains($html, 'data-central="notice"'));
 	\YangSheep\Ecommerce\Core\Provider\YSProviderLifecycleState::$enabled = true; unset($GLOBALS['pn_settings']['paynow_enabled']);
 	$GLOBALS['pn_plain_rest'] = true; $html = pn_render();
 	pn_check('plain permalink callback appends token with ampersand', str_contains(html_entity_decode($html), 'rest_route=/ys-ecommerce/v1/paynow/status-callback&token='));
 	$GLOBALS['pn_plain_rest'] = false;
 	$GLOBALS['pn_token_unavailable'] = true; $html = pn_render();
-	pn_check('unavailable durable token does not offer incomplete status URL', !str_contains($html, 'id="paynow-status-callback-url"') && str_contains($html, '貨態回傳密鑰尚未就緒'));
+	pn_check('unavailable durable token does not offer incomplete status URL', !str_contains($html, 'id="paynow-status-callback-url"') && str_contains($html, '貨態回傳網址沒有產生'));
+	pn_check('unavailable token hint is plain muted text, not a notice', str_contains($html, pn_note('貨態回傳網址沒有產生。請重新整理本頁，網址出現後再填到 PayNow 後台。')) && !str_contains($html, 'data-central="notice"'));
 	$GLOBALS['pn_token_unavailable'] = false;
 	$GLOBALS['pn_settings'] = ['shipping_paynow_user_account' => 'test-account', 'shipping_paynow_apicode' => 'test-encrypted:' . base64_encode('fixture-only-api')];
 	$html = pn_render();
@@ -166,7 +173,7 @@ namespace {
 		pn_check('out-of-contract TCAT parcel weight ' . $bad_weight . ' keeps saved value and tells the operator', ($GLOBALS['pn_settings']['shipping_paynow_tcat_weight'] ?? null) === '2.5' && str_contains($GLOBALS['pn_redirect'] ?? '', 'updated=1&tcat_weight_kept=1'));
 	}
 	$_GET['tcat_weight_kept'] = '1'; $kept_html = pn_render(); unset($_GET['tcat_weight_kept']);
-	pn_check('kept TCAT parcel weight shows a central warning', str_contains($kept_html, '黑貓預設包裹重量需在 20 公斤以內') && substr_count($kept_html, 'value="2.5"') === 1);
+	pn_check('kept TCAT parcel weight is explained in plain muted text', str_contains($kept_html, pn_note('黑貓預設包裹重量需在 20 公斤以內、最多 5 個字元，這次沒有變更，沿用原本的值。', true)) && !str_contains($kept_html, 'data-central="notice"') && substr_count($kept_html, 'value="2.5"') === 1);
 	$_POST['shipping_paynow_tcat_weight'] = '';
 	try { \YangSheep\YSCartPaynow\Admin\PaynowSettings::handle_save(); } catch (\RuntimeException $e) {}
 	pn_check('blank TCAT parcel weight returns to reference default', ($GLOBALS['pn_settings']['shipping_paynow_tcat_weight'] ?? null) === '');
@@ -182,7 +189,9 @@ namespace {
 		pn_check('invalid or array sender email preserves saved value and warns', ($GLOBALS['pn_settings']['shipping_paynow_sender_email'] ?? null) === 'sender+shop@example.invalid' && str_contains($GLOBALS['pn_redirect'] ?? '', 'sender_email_kept=1'));
 	}
 	$_GET['sender_email_kept'] = '1'; $email_html = pn_render(); unset($_GET['sender_email_kept']);
-	pn_check('invalid sender email displays central validation warning', str_contains($email_html, '寄件人電子郵件格式不正確') && str_contains($email_html, 'data-central="notice"'));
+	pn_check('invalid sender email is explained in plain muted text', str_contains($email_html, pn_note('寄件人電子郵件格式不正確，這次沒有變更，請確認後再儲存。', true)) && !str_contains($email_html, 'data-central="notice"'));
+	$_GET['updated'] = '1'; $saved_html = pn_render(); unset($_GET['updated']);
+	pn_check('save confirmation stays a single status notice', 1 === substr_count($saved_html, 'data-central="notice"') && str_contains($saved_html, '設定已儲存。'));
 	$_POST['shipping_paynow_sender_email'] = '';
 	try { \YangSheep\YSCartPaynow\Admin\PaynowSettings::handle_save(); } catch (\RuntimeException $e) {}
 	pn_check('blank sender email is saved empty to permit shop fallback', ($GLOBALS['pn_settings']['shipping_paynow_sender_email'] ?? null) === '' && !str_contains($GLOBALS['pn_redirect'] ?? '', 'sender_email_kept'));

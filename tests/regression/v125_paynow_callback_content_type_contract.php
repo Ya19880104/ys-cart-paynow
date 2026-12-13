@@ -17,7 +17,7 @@ namespace {
 	define('ABSPATH', __DIR__ . '/');
 	define('YS_CART_PAYNOW_DIR', dirname(__DIR__, 2) . '/');
 	class WP_Error { public function __construct(public $code = '', public $message = '', public $data = []) {} }
-	class WP_REST_Request { public function get_body() { return ''; } public function get_content_type() { return ['value' => 'text/plain']; } public function get_header($k) { return 'text/plain'; } }
+	class WP_REST_Request { public function get_method(): string { return 'POST'; } public function get_body() { return ''; } public function get_content_type() { return ['value' => 'text/plain']; } public function get_header($k) { return 'text/plain'; } }
 	function __($s, $d = null) { return $s; }
 	function sanitize_key($s) { return preg_replace('/[^a-z0-9_\-]/', '', strtolower((string) $s)); }
 	spl_autoload_register(static function ($c) { $p = 'YangSheep\\YSCartPaynow\\'; if (str_starts_with($c, $p)) { $f = YS_CART_PAYNOW_DIR . 'src/' . str_replace('\\', '/', substr($c, strlen($p))) . '.php'; if (is_file($f)) { require_once $f; } } });

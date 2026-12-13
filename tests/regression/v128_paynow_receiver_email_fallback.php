@@ -1,9 +1,7 @@
 <?php
 /**
- * 收件人 Email 只用訂單的 Email（1.1.19 起）：訂單沒有 Email 時 Receiver_Email 送空字串，不拿商店 Email（shop_email）
- * 或寄件人 Email 頂替。PayNow 會照收件人 Email 寄通知信，訂單沒有 Email 就不該有人收到信。
- * PayNow 宅配文件 1.9 第 7 頁 Receiver_Email 的「必須」欄是 Y、備註空白（同表 Remark、Sender_Email 也是 Y 但註明可填空字串），
- * 所以鍵照送、值是空字串；WC 版與參考實作一樣直接帶訂單 Email、不另補。
+ * 取代 1.1.19 的空字串送出規則：收件人 Email 只用顧客資料，缺值在本機拒絕，不送 PayNow。
+ * 不拿商店 Email（shop_email）或寄件人 Email 頂替。保留有顧客 Email 的 wire、金額與 PassCode 對照。
  * 寄件人 Email 是店家自己的設定，規則不變（設定值優先，留空用商店 Email），另由 v130 驗證；其他欄位與 PassCode 不變。
  * 檔名沿用 1.1.15 的 v128，方便新舊版逐檔對照。離線執行，所有值都是合成值。
  * 用法：php tests/regression/v128_paynow_receiver_email_fallback.php [外掛根目錄]
@@ -52,6 +50,7 @@ namespace {
 
 	$pass = 0; $fail = 0;
 	function check( string $n, bool $ok ): void { global $pass, $fail; echo ( $ok ? 'PASS ' : 'FAIL ' ) . $n . PHP_EOL; $ok ? ++$pass : ++$fail; }
+	function blocked( array $r ): bool { return false === ( $r['success'] ?? null ) && 'provider_failed' === ( $r['outcome'] ?? null ) && false === ( $r['automatic_retry_allowed'] ?? null ) && '這張訂單沒有收件人 Email，PayNow 要求必填。請在訂單補上顧客 Email，再建立物流單' === ( $r['message'] ?? null ); }
 	/** 最後一次送出的 POST body 與解開的建單參數。 */
 	function sent(): array { $c = end( $GLOBALS['calls'] ); if ( ! is_array( $c ) ) { return [ [], [] ]; } $plain = openssl_decrypt( base64_decode( $c[1]['body']['JsonOrder'], true ), 'DES-EDE3', '123456789070828783123456', OPENSSL_NO_PADDING ); return [ $c[1]['body'], json_decode( rtrim( (string) $plain, "\0" ), true ) ?? [] ]; }
 	/** 整份送出的內容（明文參數、濾鏡看到的參數、POST body）裡有沒有出現這個字串（不分大小寫）。 */
@@ -78,22 +77,21 @@ namespace {
 	check( 'order email present: Sender_Email is the configured sender email', 'sender@example.invalid' === ( $p['Sender_Email'] ?? null ) );
 	$with_email = $p;
 
-	// ── 2. 沒有 Email 的訂單：收件人 Email 空白，整份送出內容都沒有商店 Email ──
+	// ── 2. 沒有顧客 Email 的訂單：不組建單 payload、不送 API，提示補顧客資料 ──
 	[ $r, $p, $n ] = create_with( '' );
-	check( 'order without email: request is still sent once and created', ( $r['success'] ?? false ) && 1 === $n );
-	check( 'order without email: Receiver_Email key is sent with an empty value', array_key_exists( 'Receiver_Email', $p ) && '' === $p['Receiver_Email'] );
+	check( 'order without email: request is rejected before sending with an actionable customer-email message', blocked( $r ) && 0 === $n );
+	check( 'order without email: no empty Receiver_Email payload is sent', [] === $p );
 	check( 'order without email: the shop email appears nowhere in what is sent', ! anywhere( 'shop@example.invalid' ) );
-	check( 'order without email: the sender email is not reused as Receiver_Email', 'sender@example.invalid' === ( $p['Sender_Email'] ?? null ) && '' === ( $p['Receiver_Email'] ?? null ) );
-	check( 'order without email: params seen by the create filter also carry an empty Receiver_Email', 1 === count( $GLOBALS['filtered'] ) && '' === ( $GLOBALS['filtered'][0]['Receiver_Email'] ?? null ) );
-	$diff = array_keys( array_diff_assoc( $p, $with_email ) );
-	check( 'order without email: only Receiver_Email differs from the order-email request', [ 'Receiver_Email' ] === $diff );
-	check( 'order without email: PassCode and amount unchanged', ( $p['PassCode'] ?? '' ) === P::pass_code( 'synthetic-merchant-77', 'YSLABCDEF0123456789A', '150', 'Syn14apicode!x' ) && '150' === ( $p['TotalAmount'] ?? null ) );
-	check( 'order without email: field list and order unchanged', array_keys( $p ) === array_keys( $with_email ) );
+	check( 'order without email: the sender email is not reused as Receiver_Email', blocked( $r ) && 0 === $n && ! anywhere( 'sender@example.invalid' ) );
+	check( 'order without email: no create filter receives an empty Receiver_Email', [] === $GLOBALS['filtered'] );
+	check( 'order without email: local rejection does not rewrite the valid-email wire comparison', blocked( $r ) && 'buyer@example.invalid' === $with_email['Receiver_Email'] );
+	check( 'valid customer email: PassCode and amount unchanged', ( $with_email['PassCode'] ?? '' ) === P::pass_code( 'synthetic-merchant-77', 'YSLABCDEF0123456789A', '150', 'Syn14apicode!x' ) && '150' === ( $with_email['TotalAmount'] ?? null ) );
+	check( 'valid customer email: field list and order unchanged', array_keys( $with_email ) === [ 'user_account', 'apicode', 'OrderNo', 'Logistic_service', 'Description', 'DeliverMode', 'TotalAmount', 'PassCode', 'EC', 'Receiver_Name', 'Receiver_Phone', 'Receiver_Email', 'Sender_Name', 'Sender_Phone', 'Sender_Email', 'Sender_address', 'Remark', 'receiver_storeid', 'receiver_storename', 'Receiver_address', 'return_storeid' ] );
 
 	[ $r, $p ] = create_with( 'model@example.invalid', '   ' );
-	check( 'blank passed email: sent as empty, not replaced by the order model or shop email', '' === ( $p['Receiver_Email'] ?? null ) && ! anywhere( 'shop@example.invalid' ) && ! anywhere( 'model@example.invalid' ) );
+	check( 'blank passed email: blocked, not replaced by the order model or shop email', blocked( $r ) && [] === $p && ! anywhere( 'shop@example.invalid' ) && ! anywhere( 'model@example.invalid' ) );
 	[ $r, $p ] = create_with( 'model@example.invalid', '<b></b>' );
-	check( 'markup-only passed email: sent as empty', '' === ( $p['Receiver_Email'] ?? null ) && ! anywhere( 'shop@example.invalid' ) );
+	check( 'markup-only passed email: blocked before sending', blocked( $r ) && [] === $p && ! anywhere( 'shop@example.invalid' ) );
 
 	[ $r, $p ] = create_with( 'model@example.invalid', 'passed@example.invalid' );
 	check( 'passed email wins over the order model', 'passed@example.invalid' === ( $p['Receiver_Email'] ?? null ) );
@@ -103,7 +101,7 @@ namespace {
 	// ── 3. 寄件人 Email 留空時用商店 Email（1.1.16 的寄件人規則，不在本次範圍）：只影響 Sender_Email，不會跑到收件人 ──
 	E::$settings['shipping_paynow_sender_email'] = '';
 	[ $r, $p, $n ] = create_with( '' );
-	check( 'blank sender setting: Sender_Email uses the shop email, Receiver_Email stays empty', ( $r['success'] ?? false ) && 1 === $n && 'shop@example.invalid' === ( $p['Sender_Email'] ?? null ) && '' === ( $p['Receiver_Email'] ?? null ) );
+	check( 'blank sender setting: shop email does not replace the missing receiver email', blocked( $r ) && 0 === $n && [] === $p );
 	[ $r, $p ] = create_with( 'buyer@example.invalid' );
 	check( 'blank sender setting: order email still goes to Receiver_Email only', 'buyer@example.invalid' === ( $p['Receiver_Email'] ?? null ) && 'shop@example.invalid' === ( $p['Sender_Email'] ?? null ) );
 	E::$settings['shipping_paynow_sender_email'] = 'sender@example.invalid';
@@ -112,7 +110,7 @@ namespace {
 	foreach ( [ '', '  <b>shop2@example.invalid</b> ', 'shop3@example.invalid' ] as $shop ) {
 		E::$settings['shop_email'] = $shop;
 		[ $r, $p, $n ] = create_with( '' );
-		check( 'shop email setting "' . trim( strip_tags( $shop ) ) . '": Receiver_Email stays empty', ( $r['success'] ?? false ) && 1 === $n && '' === ( $p['Receiver_Email'] ?? null ) && ( '' === trim( strip_tags( $shop ) ) || ! anywhere( trim( strip_tags( $shop ) ) ) ) );
+		check( 'shop email setting "' . trim( strip_tags( $shop ) ) . '": missing customer email remains blocked', blocked( $r ) && 0 === $n && [] === $p && ( '' === trim( strip_tags( $shop ) ) || ! anywhere( trim( strip_tags( $shop ) ) ) ) );
 	}
 	E::$settings['shop_email'] = 'shop@example.invalid';
 

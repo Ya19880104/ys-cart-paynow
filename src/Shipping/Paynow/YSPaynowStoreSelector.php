@@ -99,9 +99,16 @@ class YSPaynowStoreSelector {
 	public static function handle_store_callback( \WP_REST_Request $request ) {
 		if ( ! Plugin::is_callback_processing_enabled() ) { YSLogger::info( 'paynow_store', 'PayNow store callback ignored because shipping is disabled.' ); return new \WP_REST_Response( 'OK', 200 ); }
 		$store_info = self::parse_store_callback( $request );
-		if ( $store_info instanceof \WP_Error ) { YSLogger::warning( 'paynow_store', 'PayNow store callback rejected.', [ 'reason' => $store_info->get_error_code() ] ); return $store_info; }
+		if ( $store_info instanceof \WP_Error ) {
+			if ( 'paynow_map_context_missing' === $store_info->get_error_code() ) {
+				$limited = Plugin::check_failed_callback_verification( 'paynow_store_callback' );
+				if ( null !== $limited ) { return $limited; }
+			}
+			YSLogger::warning( 'paynow_store', 'PayNow store callback rejected.', [ 'reason' => $store_info->get_error_code() ] );
+			return $store_info;
+		}
 		$temp_id = self::scalar( $request->get_param( 'temp_id' ) );
-		if ( false === set_transient( 'ys_ec_paynow_store_' . $temp_id, $store_info, 30 * MINUTE_IN_SECONDS ) ) { return new \WP_Error( 'paynow_store_save_failed', __( '門市資料暫時無法儲存，請重新選擇。', 'ys-cart-paynow' ), [ 'status' => 503 ] ); }
+		if ( false === set_transient( 'ys_ec_paynow_store_' . $temp_id, $store_info, 30 * MINUTE_IN_SECONDS ) ) { return new \WP_Error( 'paynow_store_save_failed', __( '門市沒有存到，請再選一次。', 'ys-cart-paynow' ), [ 'status' => 503 ] ); }
 		delete_transient( 'ys_ec_paynow_map_' . $temp_id );
 		YSLogger::info( 'paynow_store', 'PayNow store selection received.' );
 		self::render_callback_page( $store_info );

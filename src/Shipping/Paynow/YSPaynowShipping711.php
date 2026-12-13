@@ -22,6 +22,11 @@ class YSPaynowShipping711 extends YSPaynowShipping {
 		return (float) $this->get_option( 'base_fee', 60 );
 	}
 
+	/** 沒有存過基本運費時的實收金額（同 calculate_cost() 的預設）；只給核心物流設定頁顯示。 */
+	public function default_base_fee(): float {
+		return 60.0;
+	}
+
 	public function supports_cvs_selection(): bool {
 		return true;
 	}

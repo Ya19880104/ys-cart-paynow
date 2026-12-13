@@ -100,9 +100,10 @@ namespace {
 	$reason = substr($r['message'] ?? '', strlen('PayNow 回覆：'));
 	check('provider reason is readable plain text without controls and capped at 100 characters', str_starts_with($reason, '驗證失敗') && mb_strlen($reason, 'UTF-8') === 100 && !preg_match('/[\x00-\x1F\x7F<>]/', $reason));
 	check('order note uses the same capped redacted reason', count($notes) === 1 && ($notes[0][2]['message'] ?? '') === '建立物流單失敗：' . $reason);
-	foreach (['not-json', '{"Status":"S"}'] as $body) {
+	// 1.1.20 起訊息寫 PayNow 回了什麼，不再是「PayNow 未確認物流單建立成功。」；一樣結果未知、不寫訂單紀錄。
+	foreach (['not-json' => 'PayNow 回覆的內容不是預期的格式：not-json', '{"Status":"S"}' => 'PayNow 回覆狀態 S，但沒有物流單號。'] as $body => $expected) {
 		[$r,$p,$n,$notes] = create($body);
-		check('non-JSON or missing number keeps original message ' . $body, $r === ['success' => false, 'message' => 'PayNow 未確認物流單建立成功。'] && $n === 1 && $notes === []);
+		check('non-JSON or missing number states the reply and stays indeterminate ' . $body, $r === ['success' => false, 'message' => $expected] && $n === 1 && $notes === []);
 	}
 	foreach (['{"Status":"F"}', '{"Status":"F","ErrorMsg":[]}'] as $body) {
 		[$r,$p,$n,$notes] = create($body);

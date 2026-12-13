@@ -101,7 +101,8 @@ namespace {
 	}
 }
 namespace YangSheep\YSCartPaynow {
-	class Plugin { public static bool $enabled = true; public static function is_callback_processing_enabled(): bool { return self::$enabled; } }
+	// Legacy-core seam; v137 exercises the actual Plugin and limiter dispatch.
+	class Plugin { public static bool $enabled = true; public static function is_callback_processing_enabled(): bool { return self::$enabled; } public static function check_failed_callback_verification(string $context): ?\WP_Error { return null; } }
 }
 namespace YangSheep\YSCartPaynow\Shipping\Paynow {
 	class YSPaynowCredentials { public static function status_token(): string { return 'synthetic-token'; } }

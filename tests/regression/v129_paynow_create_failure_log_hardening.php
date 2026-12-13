@@ -55,7 +55,8 @@ namespace {
 	$pass = 0; $fail = 0;
 	function check( string $n, bool $ok ): void { global $pass, $fail; echo ( $ok ? 'PASS ' : 'FAIL ' ) . $n . PHP_EOL; $ok ? ++$pass : ++$fail; }
 
-	const MSG_UNCONFIRMED = 'PayNow 未確認物流單建立成功。';
+	// 1.1.20 起 JSON 字串、HTML 這類回覆，店家訊息寫出去機密後的回覆開頭；錯誤訊息記在 context.response.ErrorMsg。
+	const MSG_NOT_EXPECTED = 'PayNow 回覆的內容不是預期的格式：';
 	const PERSONAL_KEYS = [ 'Receiver_Name', 'Receiver_Phone', 'Receiver_Email', 'Receiver_address', 'Sender_Name', 'Sender_Phone', 'Sender_Email', 'Sender_address' ];
 	$personal = [ '合成收件人甲', '0912345678', 'rcv@example.invalid', '合成門市地址九號', '合成寄件人乙', '0987654321', '合成寄件地址', '100合成寄件地址' ];
 	\YangSheep\Ecommerce\Models\YSOrder::$orders = [ 42 => [ 'total' => 150, 'billing_email' => 'rcv@example.invalid', 'cvs_store_id' => 'S001', 'cvs_store_name' => '合成門市', 'cvs_store_addr' => '合成門市地址九號' ] ];
@@ -112,7 +113,7 @@ namespace {
 	$found = leaks( $ev, $personal );
 	if ( [] !== $found ) { echo 'DIAG leaked ' . count( $found ) . ' personal value(s)' . PHP_EOL; }
 	check( 'unicode-escaped personal echo: no personal data in raw or \\u form', 1 === count( $ev ) && [] === $found );
-	check( 'unicode-escaped personal echo: message still readable', str_contains( (string) ( ctx_of( $ev )['paynow_error_msg'] ?? '' ), 'invalid' ) );
+	check( 'unicode-escaped personal echo: message still readable', str_contains( (string) ( ctx_of( $ev )['response']['ErrorMsg'] ?? '' ), 'invalid' ) );
 	check( 'unicode-escaped personal echo: redacted merchant message and sent once', false === $r['success'] && str_starts_with( $r['message'], 'PayNow 回覆：invalid ' ) && [] === leaks( [ $r['message'] ], $personal ) && 1 === $n );
 	check( 'unicode-escaped personal echo: no \\u escape left after redaction', 1 === count( $ev ) && 0 === residual_escapes( strings_of( $ev ) ) );
 
@@ -123,7 +124,7 @@ namespace {
 	[ $r, $n, $ev ] = run_create( $upper_echo, $input );
 	$found = leaks( $ev, $personal );
 	if ( [] !== $found ) { echo 'DIAG uppercase leaked ' . count( $found ) . ' personal value(s)' . PHP_EOL; }
-	check( 'uppercase-hex personal echo: no personal data in any form and no \\u escape left', 1 === count( $ev ) && [] === $found && 0 === residual_escapes( strings_of( $ev ) ) && str_contains( (string) ( ctx_of( $ev )['paynow_error_msg'] ?? '' ), 'invalid' ) );
+	check( 'uppercase-hex personal echo: no personal data in any form and no \\u escape left', 1 === count( $ev ) && [] === $found && 0 === residual_escapes( strings_of( $ev ) ) && str_contains( (string) ( ctx_of( $ev )['response']['ErrorMsg'] ?? '' ), 'invalid' ) );
 	$html_upper = '<html><body><p>收件人 ' . upper_hex( trim( wp_json_encode( '合成收件人甲' ), '"' ) ) . ' 門市 ' . upper_hex( trim( wp_json_encode( '合成門市地址九號' ), '"' ) ) . '</p></body></html>';
 	[ $r, $n, $ev ] = run_create( resp( $html_upper, 200, 'text/html; charset=utf-8' ), $input );
 	check( 'HTML body with uppercase \\u escapes: excerpt has no personal data and no \\u escape left', 'non_json' === ( ctx_of( $ev )['reason'] ?? '' ) && [] === leaks( $ev, $personal ) && 0 === residual_escapes( strings_of( $ev ) ) && str_starts_with( (string) ( ctx_of( $ev )['body_excerpt'] ?? '' ), '收件人 [redacted]' ) );
@@ -148,7 +149,7 @@ namespace {
 	[ $r, $n, $ev ] = run_create( resp( $json_string ), $input );
 	$ex = (string) ( ctx_of( $ev )['body_excerpt'] ?? '' );
 	check( 'JSON string body: excerpt is the decoded text with personal data removed', 'non_json' === ( ctx_of( $ev )['reason'] ?? '' ) && str_starts_with( $ex, '收件人 [redacted]' ) && [] === leaks( $ev, $personal ) );
-	check( 'JSON string body: return value unchanged', $r === [ 'success' => false, 'message' => MSG_UNCONFIRMED ] && 1 === $n );
+	check( 'JSON string body: message shows the decoded, redacted reply', false === ( $r['success'] ?? null ) && ! array_key_exists( 'outcome', $r ) && str_starts_with( (string) ( $r['message'] ?? '' ), MSG_NOT_EXPECTED . '收件人 [redacted]' ) && [] === leaks( [ $r['message'] ?? '' ], $personal ) && 1 === $n );
 
 	// 4. 密文被切成 9～12 字的片段回顯：8 字以上的密文片段都要遮。
 	foreach ( [ 'space-12' => [ 12, ' ' ], 'dash-9' => [ 9, '-' ] ] as $label => [ $size, $sep ] ) {
@@ -157,16 +158,16 @@ namespace {
 		$hits = cipher_windows( $ev, $cipher );
 		if ( $hits > 0 ) { echo "DIAG {$label} cipher windows left={$hits}" . PHP_EOL; }
 		check( 'chunked ciphertext (' . $label . '): no 8-character ciphertext fragment left', '' !== $cipher && 1 === count( $ev ) && 0 === $hits );
-		check( 'chunked ciphertext (' . $label . '): ordinary words kept', str_starts_with( (string) ( ctx_of( $ev )['paynow_error_msg'] ?? '' ), 'Validation ' ) );
+		check( 'chunked ciphertext (' . $label . '): ordinary words kept', str_starts_with( (string) ( ctx_of( $ev )['response']['ErrorMsg'] ?? '' ), 'Validation ' ) );
 	}
 
 	// 5. 地址去掉郵遞區號前綴也要遮（寄件地址；宅配收件地址）。
 	[ $r, $n, $ev ] = run_create( resp( json_encode( [ 'Status' => 'F', 'ErrorMsg' => '寄件地址 合成寄件地址 格式錯誤' ], JSON_UNESCAPED_UNICODE ) ), $input );
-	check( 'sender address without postcode is redacted', 1 === count( $ev ) && [] === leaks( $ev, [ '合成寄件地址' ] ) && str_contains( (string) ( ctx_of( $ev )['paynow_error_msg'] ?? '' ), '格式錯誤' ) );
+	check( 'sender address without postcode is redacted', 1 === count( $ev ) && [] === leaks( $ev, [ '合成寄件地址' ] ) && str_contains( (string) ( ctx_of( $ev )['response']['ErrorMsg'] ?? '' ), '格式錯誤' ) );
 	$home = new S(); $home->type = 'home'; $home->service = '36';
 	$home_input = $input; unset( $home_input['receiver_store_id'] ); $home_input['receiver_zipcode'] = '114'; $home_input['receiver_address'] = '合成收件地址七號';
 	[ $r, $n, $ev ] = run_create( function ( $u, $a ) { return resp( json_encode( [ 'Status' => 'F', 'ErrorMsg' => '收件地址 合成收件地址七號 無法配送' ], JSON_UNESCAPED_UNICODE ) ); }, $home_input, $home );
-	check( 'home delivery: receiver address without postcode is redacted', 1 === count( $ev ) && [] === leaks( $ev, [ '合成收件地址七號' ] ) && str_contains( (string) ( ctx_of( $ev )['paynow_error_msg'] ?? '' ), '無法配送' ) );
+	check( 'home delivery: receiver address without postcode is redacted', 1 === count( $ev ) && [] === leaks( $ev, [ '合成收件地址七號' ] ) && str_contains( (string) ( ctx_of( $ev )['response']['ErrorMsg'] ?? '' ), '無法配送' ) );
 
 	// 6. 同一個 requester：上一筆失敗留下的回應暫存，不能被下一筆「沒送出」的請求拿去寫摘要。
 	$shipping = new S(); $requester = new R( $shipping );

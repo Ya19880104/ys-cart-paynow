@@ -1,0 +1,18 @@
+{
+  "kind": "FIXED_WORDPRESS_SOURCE_EXCERPTS_NOT_FULL_WP_RUNTIME",
+  "source_file": "wp-includes/rest-api.php",
+  "source_sha256": "76a7f1bf8975467dbc0d927f5e13913d99585f84269527210f9a473f420a27f5",
+  "receipt_sha256": "0544b1aea679560e72498724f648555322141fcf71a2df2e2b6d67ddc64c9946",
+  "line_ranges": [
+    [
+      944,
+      978
+    ],
+    [
+      990,
+      1024
+    ]
+  ],
+  "excerpt_sha256": "51bcba3d0bf1a0ec9d1b9f3437e9d9c66dd25dd92fddd31e21ae75cc4d9b883f",
+  "extraction": "Exact text by source line; duplicate receipt contexts required identical; no function-body rewrite."
+}

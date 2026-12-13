@@ -3,6 +3,8 @@
 namespace YangSheep\YSCartPaynow\Admin;
 
 use YangSheep\Ecommerce\Admin\YSAdminApp;
+use YangSheep\Ecommerce\Admin\YSAdminAssets;
+use YangSheep\Ecommerce\Admin\Ui\YSAdminUi;
 use YangSheep\Ecommerce\Admin\Partials\YSAdminButtonPartial;
 use YangSheep\Ecommerce\Admin\Partials\YSAdminFieldPartial;
 use YangSheep\Ecommerce\Admin\Partials\YSAdminFormPartial;
@@ -29,6 +31,25 @@ final class PaynowSettings {
 
 	public static function register(): void {
 		add_action( 'admin_post_ys_cart_paynow_save_settings', [ self::class, 'handle_save' ] );
+		add_filter( 'ys_ec_admin_kh_addon_routes', [ self::class, 'register_admin_ui_routes' ] );
+	}
+
+	/** 宣告已具備中央元件能力的設定頁；舊核心沿用原本外觀與表單。 */
+	public static function register_admin_ui_routes( $routes ): array {
+		$routes = is_array( $routes ) ? $routes : [];
+		if ( self::admin_ui_ready() ) {
+			$routes['ys-provider-paynow'] = [ '' ];
+		}
+		return $routes;
+	}
+
+	private static function admin_ui_ready(): bool {
+		return class_exists( YSAdminAssets::class )
+			&& method_exists( YSAdminAssets::class, 'is_rebuilt_request' )
+			&& class_exists( YSAdminUi::class )
+			&& method_exists( YSAdminUi::class, 'supports' )
+			&& YSAdminUi::supports( 'table.row_open' )
+			&& YSAdminUi::supports( 'page_head.save' );
 	}
 
 	public static function handle_save(): void {
@@ -104,14 +125,14 @@ final class PaynowSettings {
 			YSAdminNoticePartial::render( [ 'text' => __( '設定已儲存。', 'ys-cart-paynow' ), 'tone' => 'success', 'dashicon' => 'yes-alt', 'attrs' => [ 'role' => 'status' ] ] );
 		}
 		if ( isset( $_GET['tcat_weight_kept'] ) ) {
-			YSAdminNoticePartial::render( [ 'text' => __( '黑貓預設包裹重量需在 20 公斤以內、最多 5 個字元，這次沒有變更，沿用原本的值。', 'ys-cart-paynow' ), 'tone' => 'warning', 'dashicon' => 'warning', 'attrs' => [ 'role' => 'status' ] ] );
+			self::render_note( __( '黑貓預設包裹重量需在 20 公斤以內、最多 5 個字元，這次沒有變更，沿用原本的值。', 'ys-cart-paynow' ), true );
 		}
 		if ( isset( $_GET['sender_email_kept'] ) ) {
-			YSAdminNoticePartial::render( [ 'text' => __( '寄件人電子郵件格式不正確，這次沒有變更，請確認後再儲存。', 'ys-cart-paynow' ), 'tone' => 'warning', 'dashicon' => 'warning', 'attrs' => [ 'role' => 'status' ] ] );
+			self::render_note( __( '寄件人電子郵件格式不正確，這次沒有變更，請確認後再儲存。', 'ys-cart-paynow' ), true );
 		}
-		if ( '' !== $missing_notice ) { self::render_missing_notice( $missing_notice ); }
+		if ( '' !== $missing_notice ) { self::render_note( $missing_notice ); }
 		if ( ! $enabled ) {
-			YSAdminNoticePartial::render( [ 'text' => __( 'PayNow 物流供應商尚未啟用；請至供應商管理啟用，再到物流設定開啟需要的通道。', 'ys-cart-paynow' ), 'tone' => 'warning', 'dashicon' => 'warning' ] );
+			self::render_note( __( 'PayNow 物流供應商尚未啟用；請至供應商管理啟用，再到物流設定開啟需要的通道。', 'ys-cart-paynow' ) );
 		}
 		YSAdminLayoutPartial::cluster_open( [ 'gap' => 1 ] );
 		YSAdminTextPartial::render( [ 'text' => __( '各項設定的操作步驟與畫面說明：', 'ys-cart-paynow' ), 'tone' => 'muted', 'size' => 13 ] );
@@ -131,7 +152,7 @@ final class PaynowSettings {
 				wp_nonce_field( self::NONCE_ACTION );
 				YSAdminSurfacePartial::open( [ 'title' => __( 'API 基本設定', 'ys-cart-paynow' ) ] );
 				YSAdminLayoutPartial::stack_open();
-				if ( '' !== $missing_notice ) { self::render_missing_notice( $missing_notice ); }
+				if ( '' !== $missing_notice ) { self::render_note( $missing_notice ); }
 				YSAdminFieldPartial::open( [ 'label' => __( '測試模式', 'ys-cart-paynow' ), 'for' => 'paynow-testmode', 'hint' => __( '測試完成後關閉，才會使用 PayNow 正式環境。', 'ys-cart-paynow' ), 'control' => [ 'type' => 'toggle', 'name' => 'shipping_paynow_testmode', 'checked' => YSPaynowCredentials::testmode() ] ] );
 				YSAdminFieldPartial::close();
 				self::render_input( 'shipping_paynow_user_account', __( '會員帳號', 'ys-cart-paynow' ), $account, __( 'PayNow 後台提供的會員帳號（user_account）。', 'ys-cart-paynow' ) );
@@ -156,7 +177,7 @@ final class PaynowSettings {
 				YSAdminLayoutPartial::stack_open();
 				self::render_copy_url( 'paynow-store-callback-url', __( '店號回傳網址', 'ys-cart-paynow' ), $store_callback, __( '貼到 PayNow 後台 → 分店物流服務設定 → 店號回傳網址。', 'ys-cart-paynow' ) );
 				if ( '' === $status_callback ) {
-					YSAdminNoticePartial::render( [ 'text' => __( '貨態回傳密鑰尚未就緒，請聯絡管理員檢查設定儲存；請勿填入不完整的貨態回傳網址。', 'ys-cart-paynow' ), 'tone' => 'warning', 'dashicon' => 'warning' ] );
+					self::render_note( __( '貨態回傳網址沒有產生。請重新整理本頁，網址出現後再填到 PayNow 後台。', 'ys-cart-paynow' ) );
 				} else {
 					self::render_copy_url( 'paynow-status-callback-url', __( '貨態回傳網址', 'ys-cart-paynow' ), $status_callback, __( '貼到 PayNow 後台 → 分店物流服務設定 → 物流回傳網址。請複製含 token 的完整網址。', 'ys-cart-paynow' ) );
 				}
@@ -175,29 +196,36 @@ final class PaynowSettings {
 		YSAdminApp::close();
 	}
 
-	private static function render_missing_notice( string $text ): void {
-		YSAdminNoticePartial::render( [ 'text' => $text, 'tone' => 'warning', 'dashicon' => 'warning', 'attrs' => [ 'role' => 'status' ] ] );
+	/**
+	 * 提示一律用一般說明文字：中央 Text 元件的灰色小字段落，無框、無底色、靠左，不做成帶色框的警告。
+	 * 儲存後才出現的說明帶 aria-live，讓螢幕閱讀器讀到。
+	 */
+	private static function render_note( string $text, bool $live = false ): void {
+		$args = [ 'text' => $text, 'tag' => 'p', 'tone' => 'muted', 'size' => 13 ];
+		if ( $live ) { $args['live'] = 'polite'; }
+		YSAdminTextPartial::render( $args );
 	}
 
 	private static function render_methods(): void {
+		$kh = self::admin_ui_ready() && YSAdminAssets::is_rebuilt_request();
 		YSAdminTablePartial::open( [ 'title' => __( '物流方法', 'ys-cart-paynow' ), 'description' => __( '通道開關、運費、免運門檻與排序請到物流設定管理。', 'ys-cart-paynow' ) ] );
 		YSAdminTablePartial::head( [ __( '物流方式', 'ys-cart-paynow' ), __( '用途', 'ys-cart-paynow' ) ] );
-		echo '<tbody>';
+		if ( $kh ) { YSAdminTablePartial::body_open(); } else { echo '<tbody>'; }
 		foreach ( [
 			[ __( 'PayNow 7-ELEVEN 超商取貨', 'ys-cart-paynow' ), __( '超商取貨與選店', 'ys-cart-paynow' ) ],
 			[ __( 'PayNow 全家超商取貨', 'ys-cart-paynow' ), __( '超商取貨與選店', 'ys-cart-paynow' ) ],
 			[ __( 'PayNow 萊爾富超商取貨', 'ys-cart-paynow' ), __( '超商取貨與選店', 'ys-cart-paynow' ) ],
 			[ __( 'PayNow 黑貓宅配', 'ys-cart-paynow' ), __( '宅配到府', 'ys-cart-paynow' ) ],
 		] as $method ) {
-			echo '<tr>';
+			if ( $kh ) { YSAdminTablePartial::row_open(); } else { echo '<tr>'; }
 			foreach ( $method as $text ) {
 				YSAdminTablePartial::cell_open();
 				echo esc_html( $text );
 				YSAdminTablePartial::cell_close();
 			}
-			echo '</tr>';
+			if ( $kh ) { YSAdminTablePartial::row_close(); } else { echo '</tr>'; }
 		}
-		echo '</tbody>';
+		if ( $kh ) { YSAdminTablePartial::body_close(); } else { echo '</tbody>'; }
 		YSAdminTablePartial::close();
 	}
 

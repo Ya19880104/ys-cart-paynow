@@ -1,0 +1,22 @@
+{
+  "copied_core_fixture": {
+    "repo": "ys-cart",
+    "pin": "6a62e2bb001e172dc533655c02abe7ecbba41b37",
+    "path": "tests/regression/fixtures/shipping-delivery-real-gate-runtime.php",
+    "sha256": "d7a11ba671402b5d64ca25663608d8619c86e880b4f068c44682605e265f4fba"
+  },
+  "copied_addon_fixture": {
+    "pin": "4f8dfa9d34011d36eb885320ddd579edbdff0a30",
+    "path": "tests/regression/v144_paynow_paymentno_callback_binding_behavior.php",
+    "sha256": "8b7ee6147df3abc9bb2fbb169cbfbf78bb4bbad7986c72ba0eb43ffb8931906f"
+  },
+  "local_changes": [
+    "core source arg becomes required --core-root; only actual src autoloads from chosen Core",
+    "finite FlowDb respects ARRAY_A for actual addon consumer",
+    "finite pipeline adds publish/recover hooks",
+    "finite native SQL seam copies v144, pins order7, synchronizes its actual committed projections to same FlowDb before actual Core consumer",
+    "recording outbox/Fence/Authority remain explicitly finite, no native DB claim",
+    "finite query Requester returns canonical two-key ShipStatus/ShipStatusMsg; actual Handler executes this response and persists its own projection"
+  ],
+  "result_sha256": "22f6a9168493dd99794823433917cbe729ba0fc5a630e33ba3280c39cc74fa74"
+}

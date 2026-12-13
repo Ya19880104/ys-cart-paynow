@@ -51,7 +51,7 @@ final class YSPaynowProtocol {
 		return is_string( $value ) ? base64_encode( $value ) : '';
 	}
 
-	/** 取消的 identifier 是 LogisticNumber；金額字串不自行四捨五入。 */
+	/** identifier 使用官方操作指定的商家 OrderNo；原金額字串不自行四捨五入。 */
 	public static function pass_code( string $account, string $identifier, string|int|float $amount, #[\SensitiveParameter] string $apicode ): string {
 		return strtoupper( hash( 'sha1', $account . $identifier . $amount . $apicode ) );
 	}

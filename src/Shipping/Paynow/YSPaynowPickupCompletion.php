@@ -2,9 +2,10 @@
 /**
  * PayNow 取貨／配達完成後自動完成訂單。
  *
- * 監聽核心既有的 `ys_ec_pipeline_state_advanced`（六參數）。只處理 PayNow 貨態回傳寫下、轉到 delivered 的事件，
- * 而且三份持久證據都要對得上：這張訂單的貨態收據（訂單紀錄，內容重算後等於事件代號）、訂單物流歷程裡同一筆轉換、
- * 目前仍有效的同一張 PayNow 物流單。訂單狀態只走核心狀態 CAS（YSOrder::transition_status），不設時間鎖，
+ * 監聽核心既有的 `ys_ec_pipeline_state_advanced`（六參數），也續辦 callback 已提交、兩端投影可核對的 delivered 觀察。
+ * 新核心由所有物流共用的完成服務處理 verified query 與 callback；本轉接只核對 PayNow 回傳的持久收據，
+ * 而且三份持久證據都要對得上：這張訂單的貨態收據（內容重算後等於事件代號）、訂單物流歷程裡同一筆轉換或實際回傳投影、
+ * 目前仍有效的同一張 PayNow 物流單；觀察續辦另驗物流單上的完整回傳投影，或同一完成碼的核心查詢投影。訂單狀態只走核心狀態 CAS（YSOrder::transition_status），不設時間鎖，
  * 也不直接寫訂單狀態或付款時間；付款時間空白時由核心在同一次 CAS 補上。PayNow 回傳沒有取貨時間欄位
  * （StoreDate／StoreTime 是到店日期與時間），所以補上的是收到回傳、處理這筆通知的時間。
  *
@@ -51,6 +52,8 @@ final class YSPaynowPickupCompletion {
 	 */
 	public static function handle( $order_id, $to, $from = '', $reason = '', $extra = [], $event_id = '' ): void {
 		unset( $from );
+		// New Core requires the original committed callback connection, absent from this public hook.
+		if ( self::has_common_completion() ) { return; }
 		// 別的物流商或不是取貨完成：不讀資料、不記錄。
 		if ( self::REASON !== $reason || self::DELIVERED !== $to ) {
 			return;
@@ -60,18 +63,35 @@ final class YSPaynowPickupCompletion {
 			self::complete( $order_id, is_array( $extra ) ? $extra : [], is_string( $event_id ) ? $event_id : '' );
 		} catch ( \Throwable $error ) {
 			// 核心改狀態後才發的其他掛鉤也可能丟例外，這時狀態可能已改；訊息不假設結果。
-			self::log( 'warning', 'PayNow 取貨後自動完成訂單途中發生錯誤，請到訂單頁確認訂單狀態。', [ 'order_id' => $order_id, 'error' => get_class( $error ) ] );
+			self::log( 'warning', 'PayNow 取貨後自動完成訂單時發生錯誤，訂單狀態以訂單頁為準。要完成訂單請到訂單頁改狀態。', [ 'order_id' => $order_id, 'error' => get_class( $error ) ] );
 		}
 	}
 
-	private static function complete( int $order_id, array $extra, string $event_id ): void {
+	/**
+	 * 貨態收據已提交後的續辦入口（含精準重送）。不接受外部傳來的物流事實，全部從持久收據重建並重驗。
+	 * 查詢先推到 delivered 時不偽造 pipeline 轉換；必須同時對上目前訂單與物流單的實際回傳投影。
+	 */
+	public static function observe_committed_callback( int $order_id, string $event_id, ?object $verified_db = null, ?array $source_scope = null ): void {
+		try {
+			self::complete( $order_id, [], $event_id, true, $verified_db, $source_scope );
+		} catch ( \Throwable $error ) {
+			if ( self::has_common_completion() && ( ( $GLOBALS['wpdb'] ?? null ) !== $verified_db || null === $verified_db || \YangSheep\Ecommerce\Services\Shipping\YSShippingDeliveryCompletion::capture_source_scope( $verified_db ) !== $source_scope ) ) { return; }
+			self::log( 'warning', 'PayNow 貨態已記錄，自動完成訂單時發生錯誤，訂單狀態以訂單頁為準。要完成訂單請到訂單頁改狀態；PayNow 重送同一通知時也會再處理。', [ 'order_id' => $order_id, 'error' => get_class( $error ) ] );
+		}
+	}
+
+	private static function complete( int $order_id, array $extra, string $event_id, bool $observation = false, ?object $verified_db = null, ?array $source_scope = null ): void {
+		$common = self::has_common_completion();
+		if ( $common && ( ! $observation || null === $verified_db || ( $GLOBALS['wpdb'] ?? null ) !== $verified_db
+			|| null === $source_scope || \YangSheep\Ecommerce\Services\Shipping\YSShippingDeliveryCompletion::capture_source_scope( $verified_db ) !== $source_scope ) ) { return; }
 		if ( ! Plugin::is_callback_processing_enabled() ) {
 			return;
 		}
+		if ( $common && ( ( $GLOBALS['wpdb'] ?? null ) !== $verified_db || \YangSheep\Ecommerce\Services\Shipping\YSShippingDeliveryCompletion::capture_source_scope( $verified_db ) !== $source_scope ) ) { return; }
 		$code     = $extra['raw_carrier_status'] ?? null;
 		$label_id = $extra['label_id'] ?? null;
-		if ( $order_id <= 0 || 1 !== preg_match( '/\A[a-f0-9]{64}\z/', $event_id ) || ( $extra['event_id'] ?? null ) !== $event_id
-			|| ! is_string( $code ) || ! in_array( $code, self::COMPLETION_CODES, true ) || ! is_int( $label_id ) || $label_id <= 0 ) {
+		if ( $order_id <= 0 || 1 !== preg_match( '/\A[a-f0-9]{64}\z/', $event_id ) || ( ! $observation && ( ( $extra['event_id'] ?? null ) !== $event_id
+			|| ! is_string( $code ) || ! in_array( $code, self::COMPLETION_CODES, true ) || ! is_int( $label_id ) || $label_id <= 0 ) ) ) {
 			self::log( 'info', 'PayNow 取貨通知沒有可核對的事件資料，沒有自動完成訂單。', [ 'order_id' => $order_id ] );
 			return;
 		}
@@ -83,21 +103,34 @@ final class YSPaynowPickupCompletion {
 		global $wpdb;
 		$context = [ 'order_id' => $order_id, 'event_id' => $event_id, 'code' => $code ];
 		$facts   = self::receipt_facts( $wpdb, $order_id, $event_id );
-		if ( null === $facts || $facts['label_id'] !== (string) $label_id || $facts['PayNowLogisticCode'] !== $code ) {
+		if ( $observation && null !== $facts ) {
+			$label_id = ctype_digit( $facts['label_id'] ) ? (int) $facts['label_id'] : 0;
+			$code = $facts['PayNowLogisticCode'];
+			$context['code'] = $code;
+		}
+		if ( null === $facts || ! is_int( $label_id ) || $label_id <= 0 || ! is_string( $code ) || ! in_array( $code, self::COMPLETION_CODES, true )
+			|| $facts['label_id'] !== (string) $label_id || $facts['PayNowLogisticCode'] !== $code ) {
 			self::log( 'info', 'PayNow 取貨通知對不上這張訂單的貨態收據，沒有自動完成訂單。', $context );
 			return;
 		}
 
 		for ( $attempt = 1; $attempt <= self::CAS_ATTEMPTS; ++$attempt ) {
+			if ( $common && ( ( $GLOBALS['wpdb'] ?? null ) !== $verified_db || \YangSheep\Ecommerce\Services\Shipping\YSShippingDeliveryCompletion::capture_source_scope( $verified_db ) !== $source_scope ) ) { return; }
 			// 每一輪都重讀並重新核對物流證據；狀態 CAS 輸了就照新狀態再判斷，不覆寫、不等待。
 			YSOrder::forget( $order_id );
 			$order = YSOrder::find( $order_id );
+			if ( $common && ( ( $GLOBALS['wpdb'] ?? null ) !== $verified_db || \YangSheep\Ecommerce\Services\Shipping\YSShippingDeliveryCompletion::capture_source_scope( $verified_db ) !== $source_scope ) ) { return; }
 			if ( ! is_object( $order ) || ! self::is_paynow_order( $order ) ) {
 				self::log( 'info', '訂單不存在或不是 PayNow 物流，沒有自動完成。', $context );
 				return;
 			}
-			if ( ! self::delivered_by_event( $order, $event_id, $label_id, $code ) || ! self::label_is_current( $wpdb, $order, $label_id, $facts ) ) {
+			$applied = $observation ? self::observed_by_receipt( $order, $facts ) : self::delivered_by_event( $order, $event_id, $label_id, $code );
+			if ( ! $applied || ! self::label_is_current( $wpdb, $order, $label_id, $facts, $observation ) ) {
 				self::log( 'info', 'PayNow 取貨通知已不是這張訂單目前的物流狀態或物流單，沒有自動完成。', $context );
+				return;
+			}
+			if ( $common ) {
+				self::delegate_to_core( $verified_db, $order, $label_id, $code, $event_id, $facts, $source_scope );
 				return;
 			}
 
@@ -130,11 +163,35 @@ final class YSPaynowPickupCompletion {
 				return;
 			}
 			if ( YSOrder::TRANSITION_LOST !== $outcome ) {
-				self::log( 'warning', 'PayNow 取貨後自動完成訂單沒有寫入成功，訂單狀態沒有變更，請手動確認。', $context + [ 'from' => $status ] );
+				self::log( 'warning', 'PayNow 取貨後自動完成訂單沒有寫入成功，訂單狀態沒有變更。要完成訂單請到訂單頁改狀態。', $context + [ 'from' => $status ] );
 				return;
 			}
 		}
-		self::log( 'warning', 'PayNow 取貨後自動完成訂單一直遇到同時改動，訂單狀態沒有變更，請手動確認。', $context );
+		self::log( 'warning', 'PayNow 取貨後自動完成訂單時一直遇到其他操作同時改動，沒有自動完成。要完成訂單請到訂單頁改狀態。', $context );
+	}
+
+	private static function has_common_completion(): bool {
+		return class_exists( '\YangSheep\Ecommerce\Services\Shipping\YSShippingDeliveryCompletion' )
+			&& method_exists( '\YangSheep\Ecommerce\Services\Shipping\YSShippingDeliveryCompletion', 'observe_callback' );
+	}
+
+	/** New Core owns completion policy and the financial CAS; old Core retains the legacy lane below. */
+	private static function delegate_to_core( $db, object $order, int $label_id, string $code, string $event_id, array $facts, array $source_scope ): void {
+		$table = self::table( $db, 'shipping_labels' );
+		$rows = self::read( $db, $db->prepare( "SELECT /* paynow_pickup_label */ * FROM `{$table}` WHERE order_id = %d AND is_cancelled = 0 AND status <> 'cancelled' ORDER BY created_at DESC, id DESC LIMIT 1", (int) $order->id ) );
+		$label = $rows[0] ?? null;
+		if ( ! is_array( $label ) || $label_id !== (int) ( $label['id'] ?? 0 ) ) { return; }
+		$binding = [];
+		$payment_bound = self::payment_receipt( $facts );
+		if ( $payment_bound && ! self::payment_binding_matches( $label, $facts ) ) { return; }
+		foreach ( [ 'provider', 'shipping_method', 'logistics_subtype', 'merchant_trade_no', 'provider_trade_no' ] as $field ) {
+			$binding[ $field ] = $payment_bound ? $facts[ 'bound_' . $field ] : (string) ( $label[ $field ] ?? '' );
+		}
+		\YangSheep\Ecommerce\Services\Shipping\YSShippingDeliveryCompletion::observe_callback(
+			(int) $order->id, $label_id, $binding, $code,
+			[ 'kind' => 'order_log', 'event_id' => $event_id, 'action' => YSPaynowStatusCallback::ACTION, 'facts' => $facts,
+				'identity_map' => [ 'merchant_trade_no' => 'orderno', 'provider_trade_no' => $payment_bound ? 'bound_provider_trade_no' : 'LogisticNumber', 'code' => 'PayNowLogisticCode', 'label_id' => 'label_id' ] ], $db, $source_scope
+		);
 	}
 
 	/**
@@ -151,17 +208,21 @@ final class YSPaynowPickupCompletion {
 			return null;
 		}
 		$decoded = json_decode( $raw, true, 16 );
-		$keys    = array_merge( [ 'label_id' ], YSPaynowStatusCallback::FIELDS );
+		$payment_bound = is_array( $decoded ) && array_key_exists( 'receipt_version', $decoded );
+		$keys    = $payment_bound ? YSPaynowStatusCallback::PAYMENT_RECEIPT_KEYS : array_merge( [ 'label_id' ], YSPaynowStatusCallback::FIELDS );
 		if ( ! is_array( $decoded ) || count( $decoded ) !== count( $keys ) ) {
 			return null;
 		}
 		$facts = [];
 		foreach ( $keys as $key ) {
-			if ( ! is_string( $decoded[ $key ] ?? null ) ) {
+			if ( $payment_bound && in_array( $key, [ 'vendor_logistic_number_present', 'vendor_optional_fields_mask' ], true ) ) {
+				if ( ! array_key_exists( $key, $decoded ) ) { return null; }
+			} elseif ( ! is_string( $decoded[ $key ] ?? null ) ) {
 				return null;
 			}
 			$facts[ $key ] = $decoded[ $key ];
 		}
+		if ( $payment_bound && ! self::valid_payment_receipt( $facts ) ) { return null; }
 		$encoded = wp_json_encode( $facts, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
 		return is_string( $encoded ) && hash_equals( $event_id, hash( 'sha256', $encoded ) ) ? $facts : null;
 	}
@@ -198,9 +259,9 @@ final class YSPaynowPickupCompletion {
 	}
 
 	/** 這張訂單目前最新的有效物流單（與回傳處理同一個查法）就是收據上的那一張，而且已是 delivered。 */
-	private static function label_is_current( $db, object $order, int $label_id, array $facts ): bool {
+	private static function label_is_current( $db, object $order, int $label_id, array $facts, bool $observation = false ): bool {
 		$table = self::table( $db, 'shipping_labels' );
-		$rows  = self::read( $db, $db->prepare( "SELECT /* paynow_pickup_label */ * FROM `{$table}` WHERE order_id = %d AND is_cancelled = 0 AND status <> 'cancelled' ORDER BY id DESC LIMIT 1", (int) ( $order->id ?? 0 ) ) );
+		$rows  = self::read( $db, $db->prepare( "SELECT /* paynow_pickup_label */ * FROM `{$table}` WHERE order_id = %d AND is_cancelled = 0 AND status <> 'cancelled' ORDER BY created_at DESC, id DESC LIMIT 1", (int) ( $order->id ?? 0 ) ) );
 		$label = $rows[0] ?? null;
 		return is_array( $label )
 			&& (string) $label_id === (string) ( $label['id'] ?? '' )
@@ -210,7 +271,76 @@ final class YSPaynowPickupCompletion {
 			&& '0' === (string) ( $label['is_cancelled'] ?? '' )
 			&& self::DELIVERED === ( $label['status'] ?? null )
 			&& $facts['orderno'] === ( $label['merchant_trade_no'] ?? null )
-			&& $facts['LogisticNumber'] === ( $label['provider_trade_no'] ?? null );
+			&& ( self::payment_receipt( $facts ) ? self::payment_binding_matches( $label, $facts ) : $facts['LogisticNumber'] === ( $label['provider_trade_no'] ?? null ) )
+			&& ( ! $observation || ( $facts['PayNowLogisticCode'] === ( $label['status_code'] ?? null )
+				&& ( self::same_receipt_facts( $label['status_detail'] ?? null, $facts ) || self::same_query_projection( $label['status_detail'] ?? null, $facts ) ) ) );
+	}
+
+	/** callback 原子落盤的 paynow_last 必須逐欄對上這張收據，不能把一般 query 的 delivered 當作 webhook 證據。 */
+	private static function observed_by_receipt( object $order, array $facts ): bool {
+		$raw = $order->shipping_status_detail ?? null;
+		if ( self::DELIVERED !== ( $order->shipping_status ?? null ) || ! is_string( $raw ) || strlen( $raw ) > 262144 ) { return false; }
+		$detail = json_decode( $raw, true, 64 );
+		$last = is_array( $detail ) ? ( $detail['paynow_last'] ?? null ) : null;
+		if ( self::payment_receipt( $facts ) ) {
+			if ( ! is_array( $last ) || count( $last ) !== count( $facts ) ) { return false; }
+			foreach ( $facts as $field => $value ) {
+				if ( ! array_key_exists( $field, $last ) || $last[ $field ] !== $value ) { return false; }
+			}
+			return true;
+		}
+		if ( ! is_array( $last ) || count( $last ) !== count( YSPaynowStatusCallback::FIELDS ) ) { return false; }
+		foreach ( YSPaynowStatusCallback::FIELDS as $field ) {
+			if ( ! is_string( $last[ $field ] ?? null ) || $last[ $field ] !== $facts[ $field ] ) { return false; }
+		}
+		return true;
+	}
+
+	private static function payment_receipt( array $facts ): bool {
+		return YSPaynowStatusCallback::PAYMENT_RECEIPT_VERSION === ( $facts['receipt_version'] ?? null );
+	}
+
+	/** Exact versioned server provenance; a self-hashed or mixed-shape object alone is not authority. */
+	private static function valid_payment_receipt( array $facts ): bool {
+		if ( ! self::payment_receipt( $facts ) || false !== $facts['vendor_logistic_number_present']
+			|| ! is_int( $facts['vendor_optional_fields_mask'] ) || $facts['vendor_optional_fields_mask'] < 0 || $facts['vendor_optional_fields_mask'] > 3
+			|| 'stored_cvs_payment_no' !== $facts['binding_provenance'] || 'paynow' !== $facts['bound_provider']
+			|| ! ctype_digit( $facts['label_id'] ) || (int) $facts['label_id'] <= 0
+			|| ! isset( YSPaynowStatusCallback::PAYMENT_METHODS[ $facts['bound_shipping_method'] ] )
+			|| YSPaynowStatusCallback::PAYMENT_METHODS[ $facts['bound_shipping_method'] ] !== $facts['bound_logistics_subtype']
+			|| $facts['bound_merchant_trade_no'] !== $facts['orderno'] || $facts['bound_paymentno'] !== $facts['paymentno'] ) { return false; }
+		foreach ( [ 'orderno', 'PayNowLogisticCode', 'paymentno', 'bound_provider_trade_no' ] as $identity ) {
+			if ( '' === $facts[ $identity ] || strlen( $facts[ $identity ] ) > 100 || sanitize_text_field( $facts[ $identity ] ) !== $facts[ $identity ] ) { return false; }
+		}
+		foreach ( [ 'OriginOrderno', 'Detail_Status_Description', 'StoreDate', 'StoreTime' ] as $field ) {
+			if ( strlen( $facts[ $field ] ) > ( 'Detail_Status_Description' === $field ? 2000 : 100 ) ) { return false; }
+		}
+		return ( 0 !== ( $facts['vendor_optional_fields_mask'] & 1 ) || '' === $facts['StoreDate'] )
+			&& ( 0 !== ( $facts['vendor_optional_fields_mask'] & 2 ) || '' === $facts['StoreTime'] );
+	}
+
+	/** All five frozen dispatch fields plus the exact stored payment number remain bound to the current label. */
+	private static function payment_binding_matches( array $label, array $facts ): bool {
+		foreach ( [ 'provider', 'shipping_method', 'logistics_subtype', 'merchant_trade_no', 'provider_trade_no' ] as $field ) {
+			if ( ( $label[ $field ] ?? null ) !== $facts[ 'bound_' . $field ] ) { return false; }
+		}
+		return ( $label['cvs_payment_no'] ?? null ) === $facts['bound_paymentno'];
+	}
+
+	private static function same_receipt_facts( $raw, array $facts ): bool {
+		if ( ! is_string( $raw ) || strlen( $raw ) > 8192 ) { return false; }
+		$stored = json_decode( $raw, true, 16 );
+		if ( ! is_array( $stored ) ) { return false; }
+		ksort( $stored ); ksort( $facts );
+		return $stored === $facts;
+	}
+
+	/** 查詢會把物流單明細換成這兩欄；只允許同一完成碼，收據與訂單上的 callback 證據仍須另行逐欄相符。 */
+	private static function same_query_projection( $raw, array $facts ): bool {
+		if ( ! is_string( $raw ) || strlen( $raw ) > 8192 ) { return false; }
+		$stored = json_decode( $raw, true, 16 );
+		if ( ! is_array( $stored ) || 2 !== count( $stored ) || ! is_string( $stored['ShipStatus'] ?? null ) || ! is_string( $stored['ShipStatusMsg'] ?? null ) ) { return false; }
+		return in_array( $stored['ShipStatus'], self::COMPLETION_CODES, true ) && $stored['ShipStatus'] === $facts['PayNowLogisticCode'];
 	}
 
 	/** 與建立物流單相同：先看履約快照的收款方式，沒有再看付款方式是不是貨到付款。 */

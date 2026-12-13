@@ -27,7 +27,8 @@ namespace {
     }
 }
 namespace YangSheep\YSCartPaynow {
-    class Plugin { public static bool $enabled = true; public static function is_callback_processing_enabled(): bool { return self::$enabled; } }
+    // Legacy-core seam; v137 exercises the actual Plugin and limiter dispatch.
+    class Plugin { public static bool $enabled = true; public static function is_callback_processing_enabled(): bool { return self::$enabled; } public static function check_failed_callback_verification(string $context): ?\WP_Error { return null; } }
 }
 namespace YangSheep\YSCartPaynow\Shipping\Paynow {
     class YSPaynowCredentials { public static function status_token(): string { return 'synthetic-token'; } }
@@ -59,7 +60,9 @@ namespace YangSheep\Ecommerce\Services\Database {
         public static array $seed=[];
         public static string $fail='';
         public array $order; public array $label; public array $lookup; public array $logs=[]; public array $writes=[]; public bool $committed=false; public bool $rolled=false; public array $snapshot=[];
-        public static function admit($driver, $nonce) { $t=new self(); $t->order=self::$seed['order']; $t->label=self::$seed['label']; $t->lookup=self::$seed['lookup']??$t->label; $t->logs=self::$seed['logs']??[]; $t->snapshot=[$t->order,$t->label,$t->logs]; return self::$last=$t; }
+        // 核心的建單紀錄表（shipping_label_attempts）：attempts 是表內的列，attempts_table=false 表示舊核心沒有這張表；attempt_reads 記下讀了什麼。
+        public array $attempts=[]; public bool $attempts_table=true; public array $attempt_reads=[];
+        public static function admit($driver, $nonce) { $t=new self(); $t->order=self::$seed['order']; $t->label=self::$seed['label']; $t->lookup=self::$seed['lookup']??$t->label; $t->logs=self::$seed['logs']??[]; $t->attempts=self::$seed['attempts']??[]; $t->attempts_table=self::$seed['attempts_table']??true; $t->snapshot=[$t->order,$t->label,$t->logs]; return self::$last=$t; }
         private function result(bool $ok=true,array $rows=[],int $affected=0) { return (object)['success'=>$ok,'rows'=>$rows,'affected_rows'=>$affected]; }
         public function begin() { return $this->result(self::$fail!=='begin'); }
         public function is_poisoned() { return false; }
@@ -70,6 +73,15 @@ namespace YangSheep\Ecommerce\Services\Database {
             if (str_contains($sql,'paynow_order_lock') || str_contains($sql,'paynow_order_read')) return $this->result(true,[$this->order]);
             if (str_contains($sql,'paynow_label_lock') || str_contains($sql,'paynow_label_read')) return $this->result(true,[$this->label]);
             if (str_contains($sql,'paynow_receipt_read')) { $key=$args[2]; return $this->result(true,isset($this->logs[$key])?[$this->logs[$key]]:[]); }
+            if (str_contains($sql,'paynow_attempts_schema')) { $this->attempt_reads[]=['schema',$args]; if(self::$fail==='attempts_schema') return $this->result(false); return $this->result(true,$this->attempts_table?[['TABLE_NAME'=>$args[0]]]:[]); }
+            if (str_contains($sql,'paynow_released_attempt')) {
+                // 唯讀、編號逐位元組相等；沒有這張表時讀取失敗。provider 條件、排序、筆數照 SQL 實際寫的套用。
+                $this->attempt_reads[]=['attempt',$args];
+                if (self::$fail==='attempts' || !$this->attempts_table || !str_contains($sql,'CAST(merchant_trade_no AS BINARY) = CAST(? AS BINARY)') || str_contains($sql,'FOR UPDATE')) return $this->result(false);
+                $rows=array_values(array_filter($this->attempts,fn($a)=>$a['merchant_trade_no']===$args[0] && (!str_contains($sql,"provider = 'paynow'") || $a['provider']==='paynow')));
+                if (str_contains($sql,'ORDER BY id DESC')) usort($rows,fn($a,$b)=>(int)$b['id']<=>(int)$a['id']);
+                return $this->result(true,str_contains($sql,'LIMIT 1')?array_slice($rows,0,1):$rows);
+            }
             throw new \RuntimeException('Unknown read marker: '.$sql);
         }
         public function prepared_write($sql,$types,$args,$expected=null) {
@@ -88,7 +100,7 @@ namespace YangSheep\Ecommerce\Services\Database {
             throw new \RuntimeException('Unknown write marker: '.$sql);
         }
         public function commit() { if(self::$fail==='commit') return $this->result(false); $this->committed=true; return $this->result(); }
-        public function rollback() { [$this->order,$this->label,$this->logs]=$this->snapshot; $this->rolled=true; return $this->result(); }
+        public function rollback() { if(self::$fail==='rollback') return $this->result(false); [$this->order,$this->label,$this->logs]=$this->snapshot; $this->rolled=true; return $this->result(); }
     }
 }
 namespace {
@@ -114,8 +126,45 @@ namespace {
         $applied=['order'=>Tx::$last->order,'label'=>Tx::$last->label,'logs'=>Tx::$last->logs]; Tx::$seed=$applied; Tx::$seed['label']['is_cancelled']='1'; $r=Callback::handle(request()); check($r->status===200 && count(Tx::$last->writes)===0,'already recorded callback ACK after label cancellation without reapplying');
         Tx::$seed=$applied; Tx::$seed['lookup']=$applied['label']; Tx::$seed['label']['id']='8'; Tx::$seed['label']['merchant_trade_no']='ORDER41-NEW'; Tx::$seed['label']['provider_trade_no']='L002'; $r=Callback::handle(request()); check($r->status===200 && count(Tx::$last->writes)===0,'already recorded callback ACK after label replacement without touching successor');
         foreach(['engine','unique','write','cas','readback','commit'] as $failure) { seed(); Tx::$fail=$failure; $hooks=count(\YangSheep\Ecommerce\Services\Shipping\YSShippingPipelineService::$hooks); $r=Callback::handle(request()); check($r->status===503 && count(\YangSheep\Ecommerce\Services\Shipping\YSShippingPipelineService::$hooks)===$hooks,'failure retry no hook '.$failure); if($failure!=='commit') check(Tx::$last->order['shipping_status']==='preparing','rollback preserves status '.$failure); }
-        seed(); $bad=request(); $bad->fields['LogisticNumber']='OTHER'; $r=Callback::handle($bad); check($r->status===403 && count(Tx::$last->writes)===0,'logistic binding mismatch zero writes');
-        seed(); Tx::$seed['label']['is_cancelled']='1'; $r=Callback::handle(request()); check($r->status===403 && count(Tx::$last->writes)===0,'cancelled label cannot receive state');
+        seed(); \YangSheep\Ecommerce\Utils\YSLogger::$entries=[]; $bad=request(); $bad->fields['LogisticNumber']='OTHER'; $r=Callback::handle($bad); check($r->status===403 && count(Tx::$last->writes)===0,'logistic binding mismatch zero writes');
+        $unknown=array_values(array_filter(\YangSheep\Ecommerce\Utils\YSLogger::$entries,fn($e)=>($e[1][2]['outcome']??null)==='unknown_label'));
+        check(1===count($unknown) && 'warning'===$unknown[0][0] && 'ORDER41'===($unknown[0][1][2]['order_no']??null) && 'OTHER'===($unknown[0][1][2]['logistic_number']??null),'1.1.20 callback with no matching label is logged with its order number and logistic number');
+        // 1.1.20：物流重新建立＝放掉舊單。已取消或已被新物流單取代的舊單，回呼只記錄、回 OK，不改訂單、不改目前的物流單。
+        seed(); \YangSheep\Ecommerce\Utils\YSLogger::$entries=[]; Tx::$seed['label']['is_cancelled']='1'; $r=Callback::handle(request()); check($r->status===200 && $r->data==='OK' && count(Tx::$last->writes)===0 && Tx::$last->order['shipping_status']==='preparing' && Tx::$last->logs===[],'cancelled label cannot receive state; callback ACKed and only logged');
+        $released=array_values(array_filter(\YangSheep\Ecommerce\Utils\YSLogger::$entries,fn($e)=>($e[1][2]['outcome']??null)==='released_label'));
+        check(1===count($released) && 'info'===$released[0][0] && 'paynow_shipping'===$released[0][1][0] && 41===($released[0][1][2]['order_id']??null) && 'ORDER41'===($released[0][1][2]['order_no']??null) && 'L001'===($released[0][1][2]['logistic_number']??null) && '5202'===($released[0][1][2]['paynow_logistic_code']??null),'cancelled label callback logged with order id, numbers and code');
+        seed(); \YangSheep\Ecommerce\Utils\YSLogger::$entries=[]; Tx::$seed['lookup']=Tx::$seed['label']; Tx::$seed['label']=array_merge(Tx::$seed['label'],['id'=>'8','merchant_trade_no'=>'ORDER41-1','provider_trade_no'=>'L002','status'=>'label_created']); $before=Tx::$seed;
+        $r=Callback::handle(request()); check($r->status===200 && count(Tx::$last->writes)===0 && Tx::$last->order===$before['order'] && Tx::$last->label===$before['label'] && Tx::$last->logs===[],'released old label callback (newer label exists) changes neither the order nor the new label');
+        $released=array_values(array_filter(\YangSheep\Ecommerce\Utils\YSLogger::$entries,fn($e)=>($e[1][2]['outcome']??null)==='released_label'));
+        check(1===count($released) && 'ORDER41'===($released[0][1][2]['order_no']??null) && 'ORDER41-1'===($released[0][1][2]['active_order_no']??null),'released old label callback logged with the current order number');
+        // 1.1.20：核心「重新建立物流單」放掉的那次建單（結果未知→店家裁決沒有建立；或物流商明確拒絕）沒有物流單，只在建單紀錄表留一列
+        // terminal_failed、label_id 空。PayNow 之後用那個舊編號送來的貨態只記錄、回 OK，不改訂單、不改新物流單、不寫訂單紀錄、不發 hook。
+        $attempt=fn(array $o=[])=>array_merge(['id'=>'1','order_id'=>'41','provider'=>'paynow','shipping_method'=>'ys_ec_paynow_ship_711','merchant_trade_no'=>'ORDER41','state'=>'terminal_failed','label_id'=>null],$o);
+        $successor=['id'=>'2','order_id'=>'41','provider'=>'paynow','shipping_method'=>'ys_ec_paynow_ship_711','merchant_trade_no'=>'ORDER41-1','state'=>'created','label_id'=>'8'];
+        // 物流單表只有新單（ORDER41-1／L002）；回呼用舊編號 ORDER41，所以物流單 0 列。
+        $released_seed=function(array $attempts) { seed(); Tx::$seed['label']=array_merge(Tx::$seed['label'],['id'=>'8','merchant_trade_no'=>'ORDER41-1','provider_trade_no'=>'L002']); Tx::$seed['attempts']=$attempts; \YangSheep\Ecommerce\Utils\YSLogger::$entries=[]; };
+        $outcomes=fn(string $o)=>array_values(array_filter(\YangSheep\Ecommerce\Utils\YSLogger::$entries,fn($e)=>($e[1][2]['outcome']??null)===$o));
+        $hooks_now=fn()=>count(\YangSheep\Ecommerce\Services\Shipping\YSShippingPipelineService::$hooks);
+        $released_seed([$attempt(),$successor]); $before=Tx::$seed; $hooks=$hooks_now(); $r=Callback::handle(request());
+        check($r->status===200 && $r->data==='OK' && count(Tx::$last->writes)===0 && Tx::$last->order===$before['order'] && Tx::$last->label===$before['label'] && Tx::$last->logs===[] && $hooks_now()===$hooks && Tx::$last->rolled && !Tx::$last->committed,'released attempt (terminal_failed, no label): callback ACKed; order, new label and order notes untouched, no hook');
+        $rel=$outcomes('released_attempt');
+        check(1===count($rel) && 'info'===$rel[0][0] && 'paynow_shipping'===$rel[0][1][0] && 41===($rel[0][1][2]['order_id']??null) && 'ORDER41'===($rel[0][1][2]['order_no']??null) && 'L001'===($rel[0][1][2]['logistic_number']??null) && '5202'===($rel[0][1][2]['paynow_logistic_code']??null) && []===$outcomes('unknown_label'),'released attempt callback logged as info released_attempt with the order id, numbers and code');
+        check([['schema',['wp_ys_ec_shipping_label_attempts']],['attempt',['ORDER41']]]===Tx::$last->attempt_reads,'released attempt is read from the prefixed attempts table by the callback order number');
+        $released_seed([$attempt(),$successor]); $q=request(); $q->fields['LogisticNumber']='L002'; $r=Callback::handle($q); check($r->status===200 && count(Tx::$last->writes)===0 && Tx::$last->label['status']==='label_created' && 1===count($outcomes('released_attempt')),'released order number carrying the new label number still only logged');
+        $released_seed([$attempt(['label_id'=>'0']),$successor]); $r=Callback::handle(request()); check($r->status===200 && count(Tx::$last->writes)===0,'released attempt whose label_id is 0 counts as no label');
+        foreach(['indeterminate','submitted','reserved','created'] as $state) { $released_seed([$attempt(['state'=>$state]),$successor]); $r=Callback::handle(request()); check($r->status===403 && count(Tx::$last->writes)===0 && 1===count($outcomes('unknown_label')) && []===$outcomes('released_attempt'),'attempt in state '.$state.' is not released: still 403 and logged as unknown label'); }
+        $released_seed([$attempt(['label_id'=>'5']),$successor]); $r=Callback::handle(request()); check($r->status===403 && count(Tx::$last->writes)===0 && []===$outcomes('released_attempt'),'terminal_failed attempt that has a label id is not released: 403');
+        $released_seed([$successor]); $r=Callback::handle(request()); check($r->status===403 && 1===count($outcomes('unknown_label')),'no attempt with that order number: 403');
+        $released_seed([$attempt(['provider'=>'payuni']),$successor]); $r=Callback::handle(request()); check($r->status===403 && []===$outcomes('released_attempt'),'attempt of another provider is not read: 403');
+        $released_seed([$attempt(['shipping_method'=>'ys_ec_payuni_ship_711']),$successor]); $r=Callback::handle(request()); check($r->status===403 && []===$outcomes('released_attempt'),'attempt whose shipping method is not a PayNow method: 403');
+        $released_seed([$attempt(),$attempt(['id'=>'3','state'=>'indeterminate'])]); $r=Callback::handle(request()); check($r->status===403,'the latest attempt with the order number decides: a newer unresolved attempt keeps 403');
+        $released_seed([$attempt(['state'=>'indeterminate']),$attempt(['id'=>'3'])]); $r=Callback::handle(request()); check($r->status===200 && count(Tx::$last->writes)===0,'the latest attempt with the order number decides: newer released attempt ACKed');
+        $released_seed([$attempt(),$successor]); $q=request(); $q->fields['orderno']='order41'; $r=Callback::handle($q); check($r->status===403,'order number compared exactly (case differs): 403');
+        foreach(['attempts','attempts_schema'] as $failure) { $released_seed([$attempt(),$successor]); Tx::$fail=$failure; $hooks=$hooks_now(); $r=Callback::handle(request()); check($r->status===503 && count(Tx::$last->writes)===0 && $hooks_now()===$hooks && []===$outcomes('released_attempt'),'attempts read failure ('.$failure.') never ACKs: 503 so PayNow retries'); }
+        $released_seed([$attempt(),$successor]); Tx::$seed['attempts_table']=false; $r=Callback::handle(request()); check($r->status===403 && 1===count($outcomes('unknown_label')) && [['schema',['wp_ys_ec_shipping_label_attempts']]]===Tx::$last->attempt_reads,'older core without the attempts table: 403 as before, attempts never queried');
+        $released_seed([$attempt(),$successor]); Tx::$fail='rollback'; $r=Callback::handle(request()); check($r->status===403 && []===$outcomes('released_attempt'),'released attempt but rollback not confirmed: 403, nothing logged');
+        seed(); $r=Callback::handle(request()); check($r->status===200 && Tx::$last->committed && []===Tx::$last->attempt_reads,'callback that matches its label never reads the attempts table');
+        seed(); Tx::$seed['order']['shipping_method_id']='ys_ec_paynow_ship_family'; $r=Callback::handle(request()); check($r->status===403 && count(Tx::$last->writes)===0,'active label whose order changed method is still refused');
         seed(); Tx::$seed['order']['shipping_status']='delivered'; $r=Callback::handle(request()); check($r->status===200 && Tx::$last->order['shipping_status']==='delivered' && count(Tx::$last->logs)===1,'out of order callback logged without regression');
         seed(); $r=Callback::handle(request('5201')); check($r->status===200 && Tx::$last->order['shipping_status']==='preparing' && count(Tx::$last->logs)===1,'unknown code recorded without invented transition');
         $raw_fields=['orderno'=>'ORDER41','LogisticNumber'=>'L001','PayNowLogisticCode'=>'5202','Detail_Status_Description'=>'安全文字','paymentno'=>'P001','StoreDate'=>'20261207','StoreTime'=>'120000'];

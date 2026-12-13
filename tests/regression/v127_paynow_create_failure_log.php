@@ -57,10 +57,14 @@ namespace {
 	const ACCOUNT = 'synthetic-merchant-77';
 	const APICODE = 'Syn14apicode!x';
 	const ORDER_NO = 'YSLABCDEF0123456789A';
-	const MSG_UNCONFIRMED = 'PayNow 未確認物流單建立成功。';
-	const MSG_TRANSPORT = 'PayNow 連線未完成，請核對物流單狀態後再操作。';
+	// 1.1.20 起訊息只寫 PayNow 回了什麼（v134 驗證全部字句）；舊的「未確認物流單建立成功」「連線未完成」不再使用。
+	const MSG_MISSING_NUMBER = 'PayNow 回覆狀態 S，但沒有物流單號。';
+	const MSG_HTTP_503 = 'PayNow 回覆 HTTP 503';
+	const MSG_TIMEOUT = 'PayNow 沒有回應（連線逾時）';
+	const MSG_NOT_EXPECTED = 'PayNow 回覆的內容不是預期的格式：';
 	// 1.1.19 起 JSON 回應多記 numbers_present（四種編號各自有沒有值，只有 true／false），由 v133 驗證內容。
-	const ALLOWED_CONTEXT = [ 'reason', 'order_id', 'order_no', 'service', 'deliver_mode', 'user_account_tail', 'empty_fields', 'http_status', 'content_type', 'body_length', 'body_excerpt', 'paynow_status', 'paynow_error_code', 'paynow_error_msg', 'paynow_return_msg', 'response_fields', 'numbers_present', 'transport_code', 'transport_message' ];
+	// 1.1.20 起改記 event、outcome、response（白名單回覆欄位與值）、transport_type、result_message，不再記 paynow_* 扁平欄位。
+	const ALLOWED_CONTEXT = [ 'event', 'outcome', 'reason', 'order_id', 'order_no', 'service', 'deliver_mode', 'user_account_tail', 'empty_fields', 'http_status', 'content_type', 'body_length', 'body_excerpt', 'response', 'response_fields', 'numbers_present', 'transport_code', 'transport_message', 'transport_type', 'result_message' ];
 	$personal = [ '合成收件人甲', '0912345678', 'rcv@example.invalid', '合成門市地址九號', '合成寄件人乙', '0987654321', 'snd@example.invalid', '合成寄件地址' ];
 	\YangSheep\Ecommerce\Models\YSOrder::$orders = [ 42 => [ 'total' => 150, 'billing_email' => 'rcv@example.invalid', 'cvs_store_id' => 'S001', 'cvs_store_name' => '合成門市', 'cvs_store_addr' => '合成門市地址九號' ] ];
 	$input = [ 'order_id' => 42, 'order_number' => 'EC20261208001', 'merchant_trade_no' => ORDER_NO, 'sender_name' => '合成寄件人乙', 'sender_phone' => '0987654321', 'sender_zipcode' => '100', 'sender_address' => '合成寄件地址',
@@ -97,9 +101,9 @@ namespace {
 	one_error_event( 'status F', $ev );
 	$ctx = ctx_of( $ev );
 	check( 'status F: reason, HTTP status and content type recorded', 'status_f' === ( $ctx['reason'] ?? '' ) && 200 === ( $ctx['http_status'] ?? null ) && 'application/json; charset=utf-8' === ( $ctx['content_type'] ?? '' ) && strlen( $body ) === ( $ctx['body_length'] ?? null ) );
-	check( 'status F: Status and error code recorded', 'F' === ( $ctx['paynow_status'] ?? null ) && 'E01' === ( $ctx['paynow_error_code'] ?? null ) );
-	check( 'status F: error message kept but secrets and personal data removed', str_contains( (string) ( $ctx['paynow_error_msg'] ?? '' ), '驗證失敗' ) && str_contains( (string) ( $ctx['paynow_error_msg'] ?? '' ), '**77' ) && no_secrets( (string) ( $ctx['paynow_error_msg'] ?? '' ) ) );
-	check( 'status F: return message recorded without markup', '請洽客服' === ( $ctx['paynow_return_msg'] ?? null ) );
+	check( 'status F: Status and error code recorded', 'F' === ( $ctx['response']['Status'] ?? null ) && 'E01' === ( $ctx['response']['ErrorCode'] ?? null ) );
+	check( 'status F: error message kept but secrets and personal data removed', str_contains( (string) ( $ctx['response']['ErrorMsg'] ?? '' ), '驗證失敗' ) && str_contains( (string) ( $ctx['response']['ErrorMsg'] ?? '' ), '**77' ) && no_secrets( (string) ( $ctx['response']['ErrorMsg'] ?? '' ) ) );
+	check( 'status F: return message recorded without markup', '請洽客服' === ( $ctx['response']['ReturnMsg'] ?? null ) );
 	check( 'status F: response field names recorded', [ 'Status', 'ErrorCode', 'ErrorMsg', 'ReturnMsg' ] === ( $ctx['response_fields'] ?? null ) );
 	check( 'status F: empty request fields listed by name only', [ 'Remark', 'return_storeid' ] === ( $ctx['empty_fields'] ?? null ) );
 	check( 'status F: JSON reply has no raw body excerpt', ! array_key_exists( 'body_excerpt', $ctx ) );
@@ -107,15 +111,15 @@ namespace {
 
 	// 2. Status=S 但沒有 LogisticNumber。
 	[ $r, $n, $ev ] = run_create( resp( '{"Status":"S","ReturnMsg":"ok","orderno":"' . ORDER_NO . '"}' ), $input );
-	check( 'missing number: return value unchanged', $r === [ 'success' => false, 'message' => MSG_UNCONFIRMED ] && 1 === $n );
+	check( 'missing number: indeterminate with the factual message', $r === [ 'success' => false, 'message' => MSG_MISSING_NUMBER ] && 1 === $n );
 	one_error_event( 'missing number', $ev );
 	$ctx = ctx_of( $ev );
-	check( 'missing number: reason, Status and field names recorded', 'missing_logistic_number' === ( $ctx['reason'] ?? '' ) && 'S' === ( $ctx['paynow_status'] ?? null ) && [ 'Status', 'ReturnMsg', 'orderno' ] === ( $ctx['response_fields'] ?? null ) );
+	check( 'missing number: reason, Status and field names recorded', 'missing_logistic_number' === ( $ctx['reason'] ?? '' ) && 'S' === ( $ctx['response']['Status'] ?? null ) && [ 'Status', 'ReturnMsg', 'orderno' ] === ( $ctx['response_fields'] ?? null ) );
 
 	// 3. HTTP 200 回 HTML：只記長度、Content-Type、去機密後的前 200 字。
 	$html = '<!DOCTYPE html><html><head><title>Runtime Error</title><style>.x{color:red}</style><script>var k="' . APICODE . '";</script></head><body><h1>Server Error in Application</h1><p>user ' . ACCOUNT . ' phone 0912345678 mail rcv@example.invalid name 合成收件人甲 store 合成門市地址九號</p>' . str_repeat( '<p>填充說明文字 filler text</p>', 60 ) . '</body></html>';
 	[ $r, $n, $ev ] = run_create( resp( $html, 200, 'text/html; charset=utf-8' ), $input );
-	check( 'HTML: return value unchanged', $r === [ 'success' => false, 'message' => MSG_UNCONFIRMED ] && 1 === $n );
+	check( 'HTML: indeterminate, message shows the redacted start of the reply', false === ( $r['success'] ?? null ) && ! array_key_exists( 'outcome', $r ) && str_starts_with( (string) ( $r['message'] ?? '' ), MSG_NOT_EXPECTED . 'Runtime Error' ) && no_secrets( (string) ( $r['message'] ?? '' ) ) && 1 === $n );
 	one_error_event( 'HTML', $ev );
 	$ctx = ctx_of( $ev );
 	$ex = (string) ( $ctx['body_excerpt'] ?? '' );
@@ -124,11 +128,11 @@ namespace {
 	check( 'HTML: excerpt is readable text without markup or script', str_contains( $ex, 'Runtime Error' ) && str_contains( $ex, 'Server Error in Application' ) && ! str_contains( $ex, '<' ) && ! str_contains( $ex, 'color:red' ) );
 	check( 'HTML: excerpt keeps the masked account tail only', str_contains( $ex, '**77' ) );
 	check( 'HTML: no API code, full account or personal data anywhere in the log', no_secrets( (string) json_encode( $ev, JSON_UNESCAPED_UNICODE ) ) );
-	check( 'HTML: no Status or error fields invented', ! array_key_exists( 'paynow_status', $ctx ) && ! array_key_exists( 'paynow_error_msg', $ctx ) );
+	check( 'HTML: no Status or error fields invented', ! array_key_exists( 'response', $ctx ) && ! array_key_exists( 'paynow_status', $ctx ) && ! array_key_exists( 'paynow_error_msg', $ctx ) );
 
 	// 4. JSON 但不是物件（純字串）也算非 JSON 物件。
 	[ $r, $n, $ev ] = run_create( resp( '"Error"' ), $input );
-	check( 'scalar JSON: unconfirmed and logged as non_json', $r === [ 'success' => false, 'message' => MSG_UNCONFIRMED ] && 'non_json' === ( ctx_of( $ev )['reason'] ?? '' ) && 1 === count( $ev ) );
+	check( 'scalar JSON: unconfirmed and logged as non_json', $r === [ 'success' => false, 'message' => MSG_NOT_EXPECTED . 'Error' ] && 'non_json' === ( ctx_of( $ev )['reason'] ?? '' ) && 1 === count( $ev ) );
 
 	// 5. 回應原樣回顯 JsonOrder 密文（含 urlencode）與 PassCode：都要遮掉。
 	$echo = function ( $u, $a ) { $c = (string) $a['body']['JsonOrder']; $pc = P::pass_code( ACCOUNT, ORDER_NO, '150', APICODE ); return resp( json_encode( [ 'Status' => 'F', 'ErrorMsg' => 'bad ' . $c . ' / ' . rawurlencode( $c ) . ' / ' . $pc . ' / ' . strtolower( $pc ) ] ) ); };
@@ -155,14 +159,14 @@ namespace {
 
 	// 6. 非 200：記 HTTP 狀態碼與內容摘要，回傳不變。
 	[ $r, $n, $ev ] = run_create( resp( '<html><body><h1>Service Unavailable</h1></body></html>', 503, 'text/html' ), $input );
-	check( 'HTTP 503: return value unchanged and sent once', $r === [ 'success' => false, 'message' => MSG_TRANSPORT ] && 1 === $n );
+	check( 'HTTP 503: indeterminate with the status code and sent once', $r === [ 'success' => false, 'message' => MSG_HTTP_503 ] && 1 === $n );
 	one_error_event( 'HTTP 503', $ev );
 	$ctx = ctx_of( $ev );
 	check( 'HTTP 503: status code, content type and excerpt recorded', 'http_status' === ( $ctx['reason'] ?? '' ) && 503 === ( $ctx['http_status'] ?? null ) && 'text/html' === ( $ctx['content_type'] ?? '' ) && 'Service Unavailable' === ( $ctx['body_excerpt'] ?? '' ) );
 
 	// 7. 連線錯誤：記錯誤碼與訊息，沒有 HTTP 狀態碼。
 	[ $r, $n, $ev ] = run_create( new WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out after 45001 milliseconds' ), $input );
-	check( 'transport: return value unchanged and sent once', $r === [ 'success' => false, 'message' => MSG_TRANSPORT ] && 1 === $n );
+	check( 'transport: indeterminate with the connection error type and sent once', $r === [ 'success' => false, 'message' => MSG_TIMEOUT ] && 1 === $n );
 	one_error_event( 'transport', $ev );
 	$ctx = ctx_of( $ev );
 	check( 'transport: error code and message recorded without HTTP status', 'transport_error' === ( $ctx['reason'] ?? '' ) && 'http_request_failed' === ( $ctx['transport_code'] ?? '' ) && str_contains( (string) ( $ctx['transport_message'] ?? '' ), 'timed out' ) && ! array_key_exists( 'http_status', $ctx ) );
@@ -172,9 +176,9 @@ namespace {
 	check( 'order mismatch: return value unchanged', $r === [ 'success' => false, 'message' => '物流回覆的訂單編號不符。' ] && 1 === $n );
 	check( 'order mismatch: logged with reason', 1 === count( $ev ) && 'order_no_mismatch' === ( ctx_of( $ev )['reason'] ?? '' ) );
 
-	// 9. 成功不寫記錄。
+	// 9. 成功也寫一筆 info 記錄（1.1.20 起每次送出都記）。
 	[ $r, $n, $ev ] = run_create( resp( '{"Status":"S","LogisticNumber":"LN1"}' ), $input );
-	check( 'success: still created and writes no log', ( $r['success'] ?? false ) && 'LN1' === ( $r['provider_trade_no'] ?? '' ) && [] === $ev && 1 === $n );
+	check( 'success: still created and writes one info log', ( $r['success'] ?? false ) && 'LN1' === ( $r['provider_trade_no'] ?? '' ) && 1 === count( $ev ) && 'info' === ( $ev[0][0] ?? '' ) && 'created' === ( ctx_of( $ev )['reason'] ?? '' ) && 'LN1' === ( ctx_of( $ev )['response']['LogisticNumber'] ?? '' ) && 1 === $n );
 
 	// 10. 非 UTF-8 與控制字元。
 	[ $r, $n, $ev ] = run_create( resp( "\xff\xfe<html>bad\x00\x07 bytes \xc3</html>", 200, "text/html\r\nX-Injected: 1" ), $input );

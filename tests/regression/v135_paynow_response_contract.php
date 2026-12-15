@@ -2,8 +2,10 @@
 declare(strict_types=1);
 namespace YangSheep\YSCartPaynow\Shipping\Paynow {
  class YSPaynowShipping {
-  public string $service='36'; public string $type='home';
-  function get_id():string{return 'ys_ec_paynow_ship_tcat';}
+  // 預設黑貓宅配（建單、查詢的案例都用它）；作廢的回覆判讀改用 7-ELEVEN（$GLOBALS['svc']='01'），見檔尾。
+  public string $service; public string $type;
+  function __construct(){$this->service=$GLOBALS['svc']??'36';$this->type='01'===$this->service?'cvs':'home';}
+  function get_id():string{return '01'===$this->service?'ys_ec_paynow_ship_711':'ys_ec_paynow_ship_tcat';}
   function get_service_code():string{return $this->service;}
   function get_type():string{return $this->type;}
   function get_user_account():string{return 'SYNTHETIC77';}
@@ -17,6 +19,8 @@ namespace YangSheep\Ecommerce { class YSEcommerce { static function get_instance
 namespace YangSheep\Ecommerce\Utils {
  class YSLogger {static array $rows=[]; static function __callStatic($m,$a){self::$rows[]=[$m,$a];}}
 }
+// 1.1.24 起核心宣告人工作廢政策（核心 3.0.5 起）才送出 7-ELEVEN、萊爾富作廢（CHANGELOG 1.1.24「從 1.1.19 升級前先看」第 2 條）；政策本身由 v149 測。
+namespace YangSheep\Ecommerce\Services\Shipping { final class YSOrderShippingCancellation { public static function provider_cancellation_policy(): string { return 'merchant_manual:v1'; } } }
 namespace {
  define('ABSPATH',__DIR__.'/'); define('YS_ECOMMERCE_TABLE_PREFIX','ys_ec_');
  class WP_Error {function __construct(private string $code='',private string $message=''){}function get_error_code(){return $this->code;}function get_error_message(){return $this->message;}}
@@ -29,7 +33,8 @@ namespace {
  function wp_remote_retrieve_response_code($r){return $r['response']['code'];}
  function wp_remote_retrieve_header($r,$k){return $r['headers'][$k]??'';}
  function wp_remote_retrieve_body($r){return $r['body'];}
- class FixtureWpdb {public string $prefix='wp_';function prepare($s,...$a){return $s;}function get_results($s){return [(object)['id'=>1,'order_id'=>0,'provider_trade_no'=>'SYNTHETIC-L1','merchant_trade_no'=>'DEMO001','shipping_method'=>'ys_ec_paynow_ship_tcat','provider'=>'paynow','is_cancelled'=>0,'status'=>'created','raw_response'=>'{"TotalAmount":"100"}']];}}
+ // 物流單列帶建單時存下的服務碼與 PayNow 收到的訂單編號、金額；1.1.24 作廢要核對這些原建單資料（CHANGELOG 1.1.24 修正第 3 條）。
+ class FixtureWpdb {public string $prefix='wp_';function prepare($s,...$a){return $s;}function get_results($s){$m=new \YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowShipping();return [(object)['id'=>1,'order_id'=>0,'provider_trade_no'=>'SYNTHETIC-L1','merchant_trade_no'=>'DEMO001','shipping_method'=>$m->get_id(),'logistics_subtype'=>$m->get_service_code(),'provider'=>'paynow','is_cancelled'=>0,'status'=>'created','raw_response'=>'{"TotalAmount":"100","OrderNo":"DEMO001"}']];}}
  $GLOBALS['wpdb']=new FixtureWpdb();
  $source=$argv[1]??dirname(__DIR__,2);
  require $source.'/src/Shipping/Paynow/YSPaynowProtocol.php';
@@ -49,12 +54,12 @@ namespace {
  }
 
  $pass=0;$fail=0;
- function contract_case(string $name,string $operation,mixed $reply,callable $expect,array $input=[]):void {
+ function contract_case(string $name,string $operation,mixed $reply,callable $expect,array $input=[],int $requests=1):void {
   global $pass,$fail;
   $GLOBALS['reply']=is_string($reply)?$reply:json_encode($reply);$GLOBALS['wire']=[];
-  $requester=new R(new S());
-  $actual=match($operation){'create'=>$requester->create_order($input),'query'=>$requester->query_status('SYNTHETIC-L1',['provider'=>'paynow']),'cancel'=>$requester->cancel_order(['provider_trade_no'=>'SYNTHETIC-L1','provider'=>'paynow','order_id'=>0,'shipping_method'=>'ys_ec_paynow_ship_tcat'])};
-  $ok=$expect($actual) && 1===count($GLOBALS['wire']);$ok?$pass++:$fail++;
+  $method=new S();$requester=new R($method);
+  $actual=match($operation){'create'=>$requester->create_order($input),'query'=>$requester->query_status('SYNTHETIC-L1',['provider'=>'paynow']),'cancel'=>$requester->cancel_order(['provider_trade_no'=>'SYNTHETIC-L1','provider'=>'paynow','order_id'=>0,'shipping_method'=>$method->get_id()])};
+  $ok=$expect($actual) && $requests===count($GLOBALS['wire']);$ok?$pass++:$fail++;
   echo ($ok?'PASS ':'FAIL ').$name.' '.json_encode(array_intersect_key($actual,array_flip(['success','outcome','message','status','label_id'])),JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES)."\n";
  }
  $good=['Status'=>'S','LogisticNumber'=>'SYNTHETIC-L1','paymentno'=>'SHIP1','orderno'=>'DEMO001','ErrorMsg'=>''];
@@ -80,6 +85,8 @@ namespace {
  contract_case('query mismatch label is not success','query',array_replace($query,['LogisticNumber'=>'OTHER-LABEL']),fn($r)=>false===($r['success']??null));
  contract_case('query valid status still rejects mismatched optional LogNo','query',array_replace($query,['LogNo'=>'OTHER-LABEL']),fn($r)=>false===($r['success']??null));
  contract_case('query unknown nonempty carrier code remains observable','query',array_replace($query,['PayNowLogisticCode'=>'9999']),fn($r)=>true===($r['success']??null)&&'9999'===($r['data']['ShipStatus']??null));
+ // 作廢回覆的判讀照舊，但 1.1.24 只對 7-ELEVEN、萊爾富送出作廢（CHANGELOG 1.1.24 修正第 3 條），所以這段改用 7-ELEVEN，每個案例都要真的送出 1 次。
+ $GLOBALS['svc']='01';
  foreach(['取消成功','訂單已取消'] as $message){
   contract_case('cancel plain '.$message,'cancel',$message,$ok);
   contract_case('cancel JSON string '.$message,'cancel',json_encode($message,JSON_UNESCAPED_UNICODE),$ok);
@@ -88,6 +95,9 @@ namespace {
  contract_case('cancel JSON bool not accepted','cancel','true',fn($r)=>false===($r['success']??null));
  contract_case('cancel known object S remains valid','cancel',['Status'=>'S','ErrorMsg'=>''],$ok);
  contract_case('cancel known object F remains unresolved','cancel',['Status'=>'F','ErrorMsg'=>'Synthetic failure'],fn($r)=>false===($r['success']??null));
+ // 黑貓不能在 YS CART 作廢（CHANGELOG 1.1.24 修正第 4 條）：不論 PayNow 會回什麼都不送出，回「請到 PayNow 後台作廢」的事實句。
+ $GLOBALS['svc']='36';
+ foreach(['取消成功',['Status'=>'S','ErrorMsg'=>'']] as $reply) contract_case('TCAT cancel is not sent and says to void it in the PayNow back office '.json_encode($reply,JSON_UNESCAPED_UNICODE),'cancel',$reply,fn($r)=>false===($r['success']??null)&&'unsupported'===($r['outcome']??null)&&'這個物流方式請到 PayNow 後台作廢物流單。'===($r['message']??null),[],0);
  echo json_encode(['pass'=>$pass,'fail'=>$fail,'boundary'=>'actual requester; intercepted HTTP only; no network/database'],JSON_UNESCAPED_SLASHES)."\n";
  exit($fail>0?1:0);
 }

@@ -51,6 +51,11 @@ $check( 'CHANGELOG first section states the upgrade notes', str_contains( $first
 $check( 'CHANGELOG first section names the published core 3.0.5', 3 === substr_count( $first, '核心 3.0.5' ) && ! str_contains( $first, '3.0.2.1.7' ), substr_count( $first, '核心 3.0.5' ) );
 $check( 'CHANGELOG first section says creation still needs Status S', str_contains( $first, 'Status=S' ) && ! str_contains( $first, '建單回覆沒有 Status' ) );
 $check( 'CHANGELOG has no open question', ! str_contains( $changelog, '待確認' ) );
+// 寫成「核心 x.y.z」的版本都要是店家拿得到的公開版；3.0.2.1.5 併進 3.0.2.1.6 公開，3.0.2.1.7 併進 3.0.5，都沒有單獨發布。
+preg_match_all( '/核心 ([0-9]+(?:\.[0-9]+)+)/u', $changelog, $core_versions );
+$unpublished = array_values( array_diff( array_unique( $core_versions[1] ), [ '3.0.2', '3.0.2.1', '3.0.2.1.6', '3.0.5' ] ) );
+$check( 'CHANGELOG names only published core versions', [] !== $core_versions[1] && [] === $unpublished, $unpublished );
+$check( 'CHANGELOG 1.1.22 says 3.0.2.1.5 was folded into 3.0.2.1.6', str_contains( $changelog, '搭配核心 3.0.2.1.6 以上使用' ) && str_contains( $changelog, '3.0.2.1.5 沒有單獨公開發布，這些核心功能隨 3.0.2.1.6 提供' ) );
 $readme = (string) file_get_contents( $root . '/README.md' );
 $check( 'README says a missing customer email stops before sending', ! str_contains( $readme, '收件人電子郵件送空白' ) && str_contains( $readme, '這張訂單沒有收件人 Email，PayNow 要求必填。請在訂單補上顧客 Email，再建立物流單' ) );
 

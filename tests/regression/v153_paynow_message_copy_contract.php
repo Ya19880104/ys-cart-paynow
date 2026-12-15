@@ -48,7 +48,9 @@ $changelog = str_replace( "\r\n", "\n", (string) file_get_contents( $root . '/CH
 $first     = preg_match( '/^## \[[^\n]*\n.*?(?=^## \[)/ms', $changelog, $match ) ? $match[0] : '';
 $check( 'CHANGELOG first section states the upgrade notes', str_contains( $first, '免運門檻' ) && str_contains( $first, '先更新核心' ) );
 // 作廢與訪客 Email 必填要的核心能力從 3.0.2.1.7 開始有，但 3.0.2.1.7 沒有公開發布；店家拿得到的是 3.0.5，所以寫 3.0.5。
-$check( 'CHANGELOG first section names the published core 3.0.5', 3 === substr_count( $first, '核心 3.0.5' ) && ! str_contains( $first, '3.0.2.1.7' ), substr_count( $first, '核心 3.0.5' ) );
+$check( 'CHANGELOG first section names the published core 3.0.5', 4 === substr_count( $first, '核心 3.0.5' ) && ! str_contains( $first, '3.0.2.1.7' ), substr_count( $first, '核心 3.0.5' ) );
+// 核心 3.0.2.1.6 要物流商取消成功才建新單，1.1.24 在沒有人工作廢政策的核心不送作廢，所以這兩項在 3.0.2.1.6 會被擋下。
+$check( 'CHANGELOG first section says rebuild and store reselection need core 3.0.5', str_contains( $first, '「重新取單」與「重選超商」需要 YS CART 核心 3.0.5 以上。核心還在 3.0.2.1.6 時，這兩項會被擋下，請先更新核心。' ) );
 $check( 'CHANGELOG first section says creation still needs Status S', str_contains( $first, 'Status=S' ) && ! str_contains( $first, '建單回覆沒有 Status' ) );
 $check( 'CHANGELOG has no open question', ! str_contains( $changelog, '待確認' ) );
 // 寫成「核心 x.y.z」的版本都要是店家拿得到的公開版；3.0.2.1.5 併進 3.0.2.1.6 公開，3.0.2.1.7 併進 3.0.5，都沒有單獨發布。

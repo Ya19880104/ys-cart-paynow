@@ -46,7 +46,9 @@ foreach ( [
 
 $changelog = str_replace( "\r\n", "\n", (string) file_get_contents( $root . '/CHANGELOG.md' ) );
 $first     = preg_match( '/^## \[[^\n]*\n.*?(?=^## \[)/ms', $changelog, $match ) ? $match[0] : '';
-$check( 'CHANGELOG first section states the upgrade notes', str_contains( $first, '免運門檻' ) && str_contains( $first, '3.0.2.1.7' ) && str_contains( $first, '先更新核心' ) );
+$check( 'CHANGELOG first section states the upgrade notes', str_contains( $first, '免運門檻' ) && str_contains( $first, '先更新核心' ) );
+// 作廢與訪客 Email 必填要的核心能力從 3.0.2.1.7 開始有，但 3.0.2.1.7 沒有公開發布；店家拿得到的是 3.0.5，所以寫 3.0.5。
+$check( 'CHANGELOG first section names the published core 3.0.5', 3 === substr_count( $first, '核心 3.0.5' ) && ! str_contains( $first, '3.0.2.1.7' ), substr_count( $first, '核心 3.0.5' ) );
 $check( 'CHANGELOG first section says creation still needs Status S', str_contains( $first, 'Status=S' ) && ! str_contains( $first, '建單回覆沒有 Status' ) );
 $check( 'CHANGELOG has no open question', ! str_contains( $changelog, '待確認' ) );
 $readme = (string) file_get_contents( $root . '/README.md' );

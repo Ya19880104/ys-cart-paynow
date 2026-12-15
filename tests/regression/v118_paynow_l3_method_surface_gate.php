@@ -80,10 +80,21 @@ v118_check(
 	preg_match( '/public function paynow_map_url\(.*?if \( ! \$this->has_enabled_paynow_shipping_methods\(\) \) \{.*?paynow_disabled/s', $runtime ) === 1
 );
 
+// 能力開關只准出現在兩處：L3 共用判斷本身，以及 1.1.24 新增的訪客 Email 必填登記（CHANGELOG 1.1.24 修正第 2 條）。
+// 後者先看能力開關，再逐個方式看 is_paynow_method_enabled()，只登記啟用中的 PayNow 方式，所以也不是只看能力開關。
+preg_match( '/private function has_enabled_paynow_shipping_methods\(\): bool \{(.*?)\n\t\}/s', $runtime, $helper_body );
+preg_match( '/public function email_required_shipping_methods\( \$methods \): array \{(.*?)\n\t\}/s', $runtime, $email_body );
 v118_check(
 	'No runtime surface uses provider capability alone after L3 gate',
 	substr_count( $runtime, 'has_enabled_paynow_shipping_methods()' ) >= 8
-		&& substr_count( $runtime, 'if ( ! $this->is_paynow_shipping_enabled() )' ) === 1
+		&& substr_count( $runtime, 'if ( ! $this->is_paynow_shipping_enabled() )' ) === 2
+		&& substr_count( (string) ( $helper_body[1] ?? '' ), 'if ( ! $this->is_paynow_shipping_enabled() )' ) === 1
+		&& substr_count( (string) ( $email_body[1] ?? '' ), 'if ( ! $this->is_paynow_shipping_enabled() )' ) === 1
+);
+
+v118_check(
+	'Guest Email requirement registers only enabled PayNow methods',
+	preg_match( '/if \( ! \$this->is_paynow_shipping_enabled\(\) \) \{ return \$methods; \}\s*foreach \( self::SHIPPING_METHOD_IDS as \$method_id \) \{\s*if \( \$this->is_paynow_method_enabled\( \$method_id \) && ! in_array\( \$method_id, \$methods, true \) \) \{\s*\$methods\[\] = \$method_id;\s*\}\s*\}\s*return \$methods;\s*$/s', (string) ( $email_body[1] ?? '' ) ) === 1
 );
 
 echo "v1.1.8 PayNow L3 method-surface gate regression: PASS={$pass} FAIL={$fail}\n";

@@ -507,7 +507,8 @@ namespace {
 	seed();
 	YSOrder::$force = 'throw_after';
 	$r = deliver( '8000' );
-	check( 200 === $r->status && 'completed' === Db::$orders[41]['status'] && 1 === count( warnings() ) && [] === Hooks::$listener_errors && str_contains( (string) ( warnings()[0][2] ?? '' ), '確認訂單狀態' ), 'exception from a later core status hook is contained with a neutral warning' );
+	// 1.1.24 把這句改寫成發生什麼事和下一步（CHANGELOG 1.1.24 修正第 10 條）；整句比對，不假設訂單狀態有沒有改。
+	check( 200 === $r->status && 'completed' === Db::$orders[41]['status'] && 1 === count( warnings() ) && [] === Hooks::$listener_errors && 'PayNow 取貨後自動完成訂單時發生錯誤，訂單狀態以訂單頁為準。要完成訂單請到訂單頁改狀態。' === (string) ( warnings()[0][2] ?? '' ), 'exception from a later core status hook is contained with a neutral warning' );
 
 	seed();
 	YSOrderAdmin::$fail = true;

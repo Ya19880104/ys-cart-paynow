@@ -168,7 +168,9 @@ namespace YangSheep\Ecommerce\Services\Shipping {
             ++self::$depth;try{return ['guard'=>true,'result'=>$fn(),'serialization_release'=>'released'];}finally{--self::$depth;}
         }
         public static function with_order_serialization_exact($id,$db,$fence,$fn):array{$reentrant=self::$depth>0;++self::$depth;try{return ['guard'=>true,'reason'=>$reentrant?'reentrant_serialization':'ok','result'=>$fn(),'serialization_release'=>$reentrant?'reentrant':'released'];}finally{--self::$depth;}}
-        public static function label_callback_authority($order_id,$label_id): string {
+        // 核心 3.0.5 起多第 3 個參數，以參考傳回目前有效的物流單編號，查詢靠它判斷有沒有有效單；替身照真核心的簽章，舊核心只傳 2 個參數也相容。
+        public static function label_callback_authority($order_id,$label_id,?int &$current_label_id=null): string {
+            $current_label_id=self::newest_active_label_id($order_id);
             $db=$GLOBALS['wpdb']; $ids=[];
             foreach($db->labels as $x){ if((int)$x['order_id']===$order_id && !$x['is_cancelled'] && $x['status']!=='cancelled'){$ids[]=(int)$x['id'];} }
             return $ids && max($ids)===$label_id ? 'current' : 'stale';

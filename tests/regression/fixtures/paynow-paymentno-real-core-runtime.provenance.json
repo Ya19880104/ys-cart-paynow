@@ -16,7 +16,8 @@
     "finite pipeline adds publish/recover hooks",
     "finite native SQL seam copies v144, pins order7, synchronizes its actual committed projections to same FlowDb before actual Core consumer",
     "recording outbox/Fence/Authority remain explicitly finite, no native DB claim",
-    "finite query Requester returns canonical two-key ShipStatus/ShipStatusMsg; actual Handler executes this response and persists its own projection"
+    "finite query Requester returns canonical two-key ShipStatus/ShipStatusMsg; actual Handler executes this response and persists its own projection",
+    "finite Authority label_callback_authority takes Core 3.0.5's third by-reference current label id and fills it from newest_active_label_id"
   ],
-  "result_sha256": "22f6a9168493dd99794823433917cbe729ba0fc5a630e33ba3280c39cc74fa74"
+  "result_sha256": "cd4e1591ed781a08d984868bf4c500a782ccedc693944ae7c643423507040017"
 }

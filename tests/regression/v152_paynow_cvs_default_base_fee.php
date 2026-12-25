@@ -4,7 +4,8 @@
  *
  * 載入外掛真實的物流方式類別；只有核心的設定讀取是替身（沒存過就回呼叫端給的預設值，與核心相同）。
  * 用法：php v152_paynow_cvs_default_base_fee.php [外掛根目錄]
- * 最後一行 MATRIX 是每一格 calculate_cost() 的結果；換成舊版外掛的根目錄再跑一次，兩行必須逐字相同。
+ * 最後一行 MATRIX 是每一格 calculate_cost() 的結果；換成舊版外掛的根目錄再跑一次，超商三種必須逐字相同。
+ * 黑貓從 1.1.25 起照基本運費欄收費，舊資料的接手另見 v154_paynow_tcat_fee_behavior.php。
  */
 declare(strict_types=1);
 
@@ -52,16 +53,14 @@ namespace {
 			$over  = $method->calculate_cost( [ [ 'line_total' => 1000 ] ] );
 			$matrix[ $suffix ][ $state ] = [ $under, $over ];
 			if ( 'Tcat' === $suffix ) {
-				// 黑貓照舊只看溫層運費，基本運費欄存了什麼都不影響。
-				$expected = 100.0;
+				// 還沒接手時，黑貓那一格的 0 與空白是舊版畫面自己顯示的，照現在的 100 元收；填過大於 0 的照店家填的。
+				$expected = 'other' === $state ? 85.0 : 100.0;
 			}
 			$check( $suffix . ' base fee ' . $state . ' keeps the charged amount', $expected === $under && 0.0 === $over, [ $under, $over ] );
 		}
 		YSEcommerce::$settings = [];
 		$charged = $method->calculate_cost( [ [ 'line_total' => 500 ] ] );
-		if ( 'Tcat' !== $suffix ) {
-			$check( $suffix . ' exposes the unsaved default fee to the core settings page', method_exists( $method, 'default_base_fee' ) && 60.0 === $method->default_base_fee() );
-		}
+		$check( $suffix . ' exposes the unsaved default fee to the core settings page', method_exists( $method, 'default_base_fee' ) && ( 'Tcat' === $suffix ? 100.0 : 60.0 ) === $method->default_base_fee() );
 		// 核心只在沒存過時顯示 default_base_fee()，所以有這個方法就必須等於沒存過時的實收，畫面和收費才會一致。
 		$check( $suffix . ' displayed default never differs from the charged default', ! method_exists( $method, 'default_base_fee' ) || $charged === $method->default_base_fee(), $charged );
 	}

@@ -688,14 +688,14 @@ namespace {
 		check( 'H6 F whose ErrorMsg is an encoded reason without duplicate wording: definite, with the decoded reason', definite( $r ) && 'PayNow 回覆：會員額度不足' === ( $r['message'] ?? null ) && '建立物流單失敗：會員額度不足' === ( $notes[0][2]['message'] ?? null ) );
 	} );
 
-	// ── G. 本次整合版本號 1.1.24：標頭、常數、README、CHANGELOG 第一筆一致 ──
+	// ── G. 本次整合版本號 1.1.25：標頭、常數、README、CHANGELOG 第一筆一致 ──
 	guarded( 'G version', function () use ( $root ) {
 		$main = (string) file_get_contents( $root . '/ys-cart-paynow.php' );
 		$readme = (string) file_get_contents( $root . '/README.md' );
 		$changelog = (string) file_get_contents( $root . '/CHANGELOG.md' );
-		check( 'G1 plugin header and constant are 1.1.24', 1 === preg_match( '/^ \* Version: 1\.1\.24\r?$/m', $main ) && str_contains( $main, "define( 'YS_CART_PAYNOW_VERSION', '1.1.24' );" ) );
-		check( 'G2 README shows v1.1.24', str_contains( $readme, '**v1.1.24 |' ) );
-		check( 'G3 CHANGELOG first entry is 1.1.24', 1 === preg_match( '/^## \[([0-9.]+)\]/m', $changelog, $m ) && '1.1.24' === $m[1] );
+		check( 'G1 plugin header and constant are 1.1.25', 1 === preg_match( '/^ \* Version: 1\.1\.25\r?$/m', $main ) && str_contains( $main, "define( 'YS_CART_PAYNOW_VERSION', '1.1.25' );" ) );
+		check( 'G2 README shows v1.1.25', str_contains( $readme, '**v1.1.25 |' ) );
+		check( 'G3 CHANGELOG first entry is 1.1.25', 1 === preg_match( '/^## \[([0-9.]+)\]/m', $changelog, $m ) && '1.1.25' === $m[1] );
 		check( 'G4 README no longer tells merchants to check the PayNow back office', ! str_contains( $readme, 'PayNow 後台核對' ) && ! str_contains( $readme, '未確認物流單建立成功' ) );
 	} );
 

@@ -107,6 +107,10 @@ final class YSPaynowPickupCompletion {
 			$label_id = ctype_digit( $facts['label_id'] ) ? (int) $facts['label_id'] : 0;
 			$code = $facts['PayNowLogisticCode'];
 			$context['code'] = $code;
+			if ( ! in_array( $code, self::COMPLETION_CODES, true ) ) {
+				// 還沒到取貨的貨態：收據對得上，只是還不用完成訂單。
+				return;
+			}
 		}
 		if ( null === $facts || ! is_int( $label_id ) || $label_id <= 0 || ! is_string( $code ) || ! in_array( $code, self::COMPLETION_CODES, true )
 			|| $facts['label_id'] !== (string) $label_id || $facts['PayNowLogisticCode'] !== $code ) {

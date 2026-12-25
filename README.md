@@ -2,7 +2,7 @@
 
 External PayNow logistics provider for YS CART.
 
-**v1.1.24 | Bundled YS Plugin Hub Client 2.0.7**
+**v1.1.25 | Bundled YS Plugin Hub Client 2.0.7**
 
 ## Requirements
 
@@ -52,6 +52,8 @@ Production defaults to `https://yangsheep.com.tw`; staging may override the Hub 
 - `vendor/yangsheep/ys-plugin-hub-client`: YS Hub install/update runtime
 
 ## PayNow configuration
+
+黑貓宅配的基本運費在 YS CART 的「物流設置」填，預設溫層在 PayNow 物流設定選。
 
 在 PayNow 物流設定的「寄件人資料」填寫寄件人電子郵件並儲存。留空時使用核心「商店資訊」的電子郵件；兩者皆未填寫時，建立物流單會提示先填寫，不會送出請求。格式不正確的設定不會覆蓋原值。
 

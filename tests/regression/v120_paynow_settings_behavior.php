@@ -41,6 +41,7 @@ namespace YangSheep\Ecommerce {
 		public function update_setting($key, $value): void { $GLOBALS['pn_settings'][$key] = $value; }
 	}
 }
+namespace YangSheep\Ecommerce\Shipping { interface YSShippingInterface {} }
 namespace YangSheep\Ecommerce\Utils {
 	final class YSCrypto {
 		public static function encrypt_for_storage(#[\SensitiveParameter] string $value): string { return 'test-encrypted:' . base64_encode($value); }
@@ -77,7 +78,7 @@ namespace YangSheep\Ecommerce\Core\Provider {
 namespace YangSheep\Ecommerce\Admin\Partials {
 	final class YSAdminKpiPartial { public static function grid_open(): void { echo '<div data-central="kpi-grid">'; } public static function grid_close(): void { echo '</div>'; } public static function card(array $a): void { echo '<div data-central="kpi-card">' . \esc_html($a['label']) . ':' . \esc_html($a['value']) . '</div>'; } }
 	final class YSAdminTablePartial { public static function open(array $a = []): void { echo '<section><h2>' . \esc_html($a['title'] ?? '') . '</h2><table>'; } public static function head(array $a): void { echo '<thead><tr>'; foreach ($a as $v) { echo '<th>' . \esc_html($v) . '</th>'; } echo '</tr></thead>'; } public static function cell_open(array $a = []): void { echo '<td>'; } public static function cell_close(): void { echo '</td>'; } public static function close(array $a = []): void { echo '</table></section>'; } }
-	final class YSAdminNoticePartial { public static function render(array $a = []): void { echo '<div data-central="notice" role="status">' . \esc_html($a['text'] ?? '') . '</div>'; } }
+	final class YSAdminNoticePartial { public static function render(array $a = []): void { echo '<div data-central="notice" role="status">' . \esc_html($a['text'] ?? '') . '</div>'; } public static function feedback(array $a): void { echo '<span data-feedback="' . \esc_attr($a['tone'] ?? 'success') . '" data-query="' . \esc_attr(implode(' ', $a['query_keys'] ?? [])) . '">' . \esc_html($a['text'] ?? '') . '</span>'; } }
 	final class YSAdminSurfacePartial { public static function open(array $a = []): void { echo '<section data-central="surface"><h2>' . \esc_html($a['title'] ?? '') . '</h2>'; } public static function close(): void { echo '</section>'; } }
 	final class YSAdminLayoutPartial {
 		public static function stack_open(array $a = []): void { echo '<div data-central="stack">'; } public static function stack_close(): void { echo '</div>'; }
@@ -90,7 +91,9 @@ namespace YangSheep\Ecommerce\Admin\Partials {
 	final class YSAdminFieldPartial {
 		public static function open(array $a = []): void {
 			$c = $a['control'] ?? []; echo '<div data-central="field"><label for="' . \esc_attr($a['for'] ?? '') . '">' . \esc_html($a['label'] ?? '') . '</label>';
-			if ($c) { echo '<input id="' . \esc_attr($a['for'] ?? '') . '" type="' . \esc_attr($c['input_type'] ?? ($c['type'] === 'toggle' ? 'checkbox' : 'text')) . '" name="' . \esc_attr($c['name'] ?? '') . '" value="' . \esc_attr($c['value'] ?? '') . '"'; foreach (($c['attrs'] ?? []) as $k => $v) { echo ' ' . \esc_attr($k) . '="' . \esc_attr($v) . '"'; } echo '>'; }
+			if ('select' === ($c['type'] ?? '')) { echo '<select id="' . \esc_attr($a['for'] ?? '') . '" name="' . \esc_attr($c['name'] ?? '') . '">'; foreach ($c['options'] as $k => $v) { echo '<option value="' . \esc_attr($k) . '"' . ((string) $k === (string) ($c['value'] ?? '') ? ' selected' : '') . '>' . \esc_html($v) . '</option>'; } echo '</select>'; }
+			elseif ($c) { echo '<input id="' . \esc_attr($a['for'] ?? '') . '" type="' . \esc_attr($c['input_type'] ?? ($c['type'] === 'toggle' ? 'checkbox' : 'text')) . '" name="' . \esc_attr($c['name'] ?? '') . '" value="' . \esc_attr($c['value'] ?? '') . '"'; foreach (($c['attrs'] ?? []) as $k => $v) { echo ' ' . \esc_attr($k) . '="' . \esc_attr($v) . '"'; } echo '>' . (isset($c['suffix']) ? '<span data-unit>' . \esc_html($c['suffix']) . '</span>' : ''); }
+			if (($a['error'] ?? '') !== '') { echo '<div role="alert">' . \esc_html($a['error']) . '</div>'; }
 			echo '<small>' . \esc_html($a['hint'] ?? '') . '</small>';
 		}
 		public static function close(): void { echo '</div>'; }
@@ -100,6 +103,8 @@ namespace YangSheep\Ecommerce\Admin\Partials {
 namespace {
 	$root = $argv[1] ?? dirname(__DIR__, 2);
 	require $root . '/src/Admin/PaynowSettings.php';
+	require $root . '/src/Shipping/Paynow/YSPaynowShipping.php';
+	require $root . '/src/Shipping/Paynow/YSPaynowShippingTcat.php';
 	$pass = 0; $failed = [];
 	function pn_check(string $label, bool $ok): void { global $pass, $failed; if ($ok) { ++$pass; echo '[PASS] ' . $label . "\n"; } else { $failed[] = $label; echo '[FAIL] ' . $label . "\n"; } }
 	function pn_render(): string { ob_start(); \YangSheep\YSCartPaynow\Admin\PaynowSettings::render_page(); return (string) ob_get_clean(); }
@@ -178,6 +183,35 @@ namespace {
 	try { \YangSheep\YSCartPaynow\Admin\PaynowSettings::handle_save(); } catch (\RuntimeException $e) {}
 	pn_check('blank TCAT parcel weight returns to reference default', ($GLOBALS['pn_settings']['shipping_paynow_tcat_weight'] ?? null) === '');
 	unset($_POST['shipping_paynow_tcat_weight']);
+
+	// 黑貓宅配的預設溫層。重量加價、離島加價在一般結帳不會收，設定頁不放這三格；已經存的值不動，計算照舊。
+	$tcat = 'shipping_ys_ec_paynow_ship_tcat_';
+	$field = static fn(string $html, string $name): string => preg_match('~<div data-central="field"><label for="' . $name . '">.*?</small></div>~s', $html, $m) ? $m[0] : '';
+	$save = static function(array $post): string { $keep = $_POST; $_POST = $post + $_POST; try { \YangSheep\YSCartPaynow\Admin\PaynowSettings::handle_save(); } catch (\RuntimeException $e) {} $_POST = $keep; return $GLOBALS['pn_redirect'] ?? ''; };
+	$html = pn_render();
+	pn_check('TCAT temperature is a select showing the current layer', str_contains($field($html, $tcat . 'temperature'), '<option value="normal" selected>常溫</option><option value="chilled">冷藏</option><option value="frozen">冷凍</option>'));
+	pn_check('surcharges that checkout does not charge are not offered', !str_contains($html, 'surcharge') && !str_contains($html, '加價'));
+	pn_check('TCAT temperature hint lists the unsaved base fees', str_contains($field($html, $tcat . 'temperature'), '現在常溫收 100 元、冷藏 150 元、冷凍 180 元'));
+	$GLOBALS['pn_settings'][$tcat . 'base_fee'] = '120'; $one = $field(pn_render(), $tcat . 'temperature');
+	pn_check('TCAT temperature hint says a saved base fee does not follow the layer', str_contains($one, '換溫層不會變') && !str_contains($one, '150 元'));
+	unset($GLOBALS['pn_settings'][$tcat . 'base_fee']);
+	$url = $save([]);
+	pn_check('a form without the TCAT temperature leaves it untouched', [] === array_filter(array_keys($GLOBALS['pn_settings']), static fn($k) => str_starts_with($k, $tcat)) && !str_contains($url, 'tcat_temperature_kept'));
+	$stored = [$tcat . 'weight_surcharge_threshold' => '10.5', $tcat . 'weight_surcharge_per_kg' => '20', $tcat . 'island_surcharge' => '80'];
+	$GLOBALS['pn_settings'] = $stored + $GLOBALS['pn_settings'];
+	$url = $save([$tcat . 'temperature' => 'chilled', $tcat . 'weight_surcharge_threshold' => '1', $tcat . 'weight_surcharge_per_kg' => '1', $tcat . 'island_surcharge' => '1']);
+	pn_check('TCAT temperature is saved', 'chilled' === ($GLOBALS['pn_settings'][$tcat . 'temperature'] ?? null) && !str_contains($url, 'tcat_temperature_kept'));
+	pn_check('saving this page never changes stored surcharges', $stored === array_intersect_key($GLOBALS['pn_settings'], $stored));
+	$method = new \YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowShippingTcat();
+	pn_check('stored surcharges are still calculated when weight and address are given', 190.0 === $method->calculate_cost([['line_total' => 500, 'weight' => 12, 'qty' => 1]]) && 270.0 === $method->calculate_cost([['line_total' => 500, 'weight' => 12, 'qty' => 1]], ['city' => '澎湖縣']));
+	foreach (['hot', ''] as $bad) {
+		$url = $save([$tcat . 'temperature' => $bad, 'shipping_paynow_sender_name' => 'name-' . $bad]);
+		pn_check('TCAT temperature rejects ' . json_encode($bad) . ', keeps the old value and saves the rest', 'chilled' === $GLOBALS['pn_settings'][$tcat . 'temperature'] && 'name-' . $bad === $GLOBALS['pn_settings']['shipping_paynow_sender_name'] && str_ends_with($url, '&tcat_temperature_kept=1'));
+	}
+	$_GET = ['updated' => '1', 'tcat_temperature_kept' => '1']; $html = pn_render(); $_GET = [];
+	pn_check('the rejected TCAT temperature shows one red line under itself', 1 === substr_count($html, 'role="alert"') && str_contains($field($html, $tcat . 'temperature'), '<div role="alert">這一格沒有儲存。請選常溫、冷藏或冷凍。</div>'));
+	pn_check('a partial save is one failure toast, not a success message', str_contains($html, '<span data-feedback="danger" data-query="updated tcat_temperature_kept">其他設定已儲存。「預設溫層」沒有儲存，請改選後再按一次「儲存 PayNow 設定」。</span>') && !str_contains($html, '>設定已儲存。<'));
+	foreach (array_keys($GLOBALS['pn_settings']) as $k) { if (str_starts_with($k, $tcat) || 'shipping_paynow_sender_name' === $k) { unset($GLOBALS['pn_settings'][$k]); } }
 	$_POST['shipping_paynow_sender_email'] = '  sen\ der+shop@example.invalid  ';
 	try { \YangSheep\YSCartPaynow\Admin\PaynowSettings::handle_save(); } catch (\RuntimeException $e) {}
 	pn_check('sender email is sanitized and saved under the correct key', ($GLOBALS['pn_settings']['shipping_paynow_sender_email'] ?? null) === 'sender+shop@example.invalid');

@@ -18,6 +18,7 @@ use YangSheep\Ecommerce\Utils\YSCrypto;
 use YangSheep\Ecommerce\YSEcommerce;
 use YangSheep\YSCartPaynow\Plugin;
 use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowCredentials;
+use YangSheep\YSCartPaynow\Shipping\Paynow\YSPaynowShippingTcat;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -25,6 +26,8 @@ final class PaynowSettings {
 	private const NONCE_ACTION = 'ys_cart_paynow_save_settings';
 	private const FORM_ID = 'ys-cart-paynow-settings-form';
 	private const HANDBOOK_URL = 'https://doc-yscart.wppro.cloud/ys-cart-paynow/';
+	/** 黑貓宅配預設溫層的存檔鍵，和核心「物流設置」的運費、免運門檻同一組。 */
+	private const TCAT_TEMPERATURE_KEY = 'shipping_ys_ec_paynow_ship_tcat_temperature';
 	private const METHODS = [
 		'ys_ec_paynow_ship_711', 'ys_ec_paynow_ship_family', 'ys_ec_paynow_ship_hilife', 'ys_ec_paynow_ship_tcat',
 	];
@@ -67,7 +70,8 @@ final class PaynowSettings {
 		self::save_apicode( trim( (string) wp_unslash( $_POST['shipping_paynow_apicode'] ?? '' ) ) );
 		$sender_email_kept = ! self::save_sender_email( $_POST['shipping_paynow_sender_email'] ?? '' );
 		$weight_kept = isset( $_POST['shipping_paynow_tcat_weight'] ) && ! self::save_tcat_weight( sanitize_text_field( wp_unslash( $_POST['shipping_paynow_tcat_weight'] ) ) );
-		wp_safe_redirect( admin_url( 'admin.php?page=ys-provider-paynow&updated=1' . ( $weight_kept ? '&tcat_weight_kept=1' : '' ) . ( $sender_email_kept ? '&sender_email_kept=1' : '' ) ) );
+		$temperature_kept = ! self::save_tcat_temperature();
+		wp_safe_redirect( admin_url( 'admin.php?page=ys-provider-paynow&updated=1' . ( $weight_kept ? '&tcat_weight_kept=1' : '' ) . ( $sender_email_kept ? '&sender_email_kept=1' : '' ) . ( $temperature_kept ? '&tcat_temperature_kept=1' : '' ) ) );
 		exit;
 	}
 
@@ -101,6 +105,42 @@ final class PaynowSettings {
 		return true;
 	}
 
+	/** 存黑貓宅配的預設溫層；不是常溫、冷藏、冷凍時保留原本的值並回 false。欄位沒有送、或不是字串時不動。 */
+	private static function save_tcat_temperature(): bool {
+		if ( ! isset( $_POST[ self::TCAT_TEMPERATURE_KEY ] ) || ! is_string( $_POST[ self::TCAT_TEMPERATURE_KEY ] ) ) {
+			return true;
+		}
+		$value = trim( sanitize_text_field( wp_unslash( $_POST[ self::TCAT_TEMPERATURE_KEY ] ) ) );
+		if ( ! isset( YSPaynowShippingTcat::get_temperature_labels()[ $value ] ) ) {
+			return false;
+		}
+		YSEcommerce::get_instance()->update_setting( self::TCAT_TEMPERATURE_KEY, $value );
+		return true;
+	}
+
+	/** 黑貓宅配的預設溫層。重量加價與離島加價在一般結帳不會收，這一頁不放。 */
+	private static function render_tcat_temperature( bool $kept ): void {
+		$method = new YSPaynowShippingTcat();
+		$labels = YSPaynowShippingTcat::get_temperature_labels();
+		$amount = static fn ( string $temperature ): string => (string) $method->default_base_fee( $temperature );
+		$hint   = null !== $method->stored_base_fee()
+			? __( '建立黑貓物流單時用這個溫層。基本運費照「物流設置」那一格收，換溫層不會變。', 'ys-cart-paynow' )
+			: sprintf( __( '建立黑貓物流單時用這個溫層。「物流設置」還沒有存過黑貓宅配的運費，現在常溫收 %1$s 元、冷藏 %2$s 元、冷凍 %3$s 元。', 'ys-cart-paynow' ), $amount( YSPaynowShippingTcat::TEMP_NORMAL ), $amount( YSPaynowShippingTcat::TEMP_CHILLED ), $amount( YSPaynowShippingTcat::TEMP_FROZEN ) );
+		$key    = self::TCAT_TEMPERATURE_KEY;
+		YSAdminFieldPartial::open( [ 'label' => __( '預設溫層', 'ys-cart-paynow' ), 'for' => $key, 'hint' => $hint, 'error' => $kept ? __( '這一格沒有儲存。請選常溫、冷藏或冷凍。', 'ys-cart-paynow' ) : '', 'control' => [ 'type' => 'select', 'name' => $key, 'options' => $labels, 'value' => $method->get_current_temperature() ] ] );
+		YSAdminFieldPartial::close();
+	}
+
+	/** 預設溫層沒有存：核心有浮出通知就用它，沒有就在頁首寫一行灰字；原因寫在那一格下面。 */
+	private static function render_partial_save(): void {
+		$text = __( '其他設定已儲存。「預設溫層」沒有儲存，請改選後再按一次「儲存 PayNow 設定」。', 'ys-cart-paynow' );
+		if ( method_exists( YSAdminNoticePartial::class, 'feedback' ) ) {
+			YSAdminNoticePartial::feedback( [ 'tone' => 'danger', 'text' => $text, 'query_keys' => [ 'updated', 'tcat_temperature_kept' ] ] );
+			return;
+		}
+		self::render_note( $text, true );
+	}
+
 	public static function render_page(): void {
 		if ( ! current_user_can( 'manage_options' ) ) {
 			wp_die( esc_html__( '您沒有足夠的權限存取此頁面。', 'ys-cart-paynow' ), '', [ 'response' => 403 ] );
@@ -121,7 +161,10 @@ final class PaynowSettings {
 		// 存檔鈕照核心慣例放頁首右上，用 form= 綁內容區的表單；不另加底部儲存列。
 		YSAdminApp::open( __( 'PayNow 物流設定', 'ys-cart-paynow' ), __( '金物流 / PayNow', 'ys-cart-paynow' ), [ [ 'label' => __( '前往物流設定', 'ys-cart-paynow' ), 'href' => admin_url( 'admin.php?page=ys-ec-shipping' ), 'variant' => 'secondary' ] ], '', [ 'save' => [ 'form' => self::FORM_ID, 'label' => __( '儲存 PayNow 設定', 'ys-cart-paynow' ) ] ] );
 		YSAdminLayoutPartial::stack_open( [ 'gap' => 'section' ] );
-		if ( isset( $_GET['updated'] ) ) {
+		$temperature_kept = isset( $_GET['updated'], $_GET['tcat_temperature_kept'] );
+		if ( $temperature_kept ) {
+			self::render_partial_save();
+		} elseif ( isset( $_GET['updated'] ) ) {
 			YSAdminNoticePartial::render( [ 'text' => __( '設定已儲存。', 'ys-cart-paynow' ), 'tone' => 'success', 'dashicon' => 'yes-alt', 'attrs' => [ 'role' => 'status' ] ] );
 		}
 		if ( isset( $_GET['tcat_weight_kept'] ) ) {
@@ -148,7 +191,7 @@ final class PaynowSettings {
 		YSAdminFormPartial::render( [
 			'id' => self::FORM_ID, 'action' => admin_url( 'admin-post.php' ),
 			'hidden' => [ 'action' => 'ys_cart_paynow_save_settings' ],
-			'body' => static function () use ( $ec, $account, $has_apicode, $missing_notice, $store_callback, $status_callback, $map_url ): void {
+			'body' => static function () use ( $ec, $account, $has_apicode, $missing_notice, $store_callback, $status_callback, $map_url, $temperature_kept ): void {
 				wp_nonce_field( self::NONCE_ACTION );
 				YSAdminSurfacePartial::open( [ 'title' => __( 'API 基本設定', 'ys-cart-paynow' ) ] );
 				YSAdminLayoutPartial::stack_open();
@@ -170,6 +213,7 @@ final class PaynowSettings {
 				YSAdminSurfacePartial::open( [ 'title' => __( '黑貓宅配', 'ys-cart-paynow' ) ] );
 				YSAdminLayoutPartial::stack_open();
 				self::render_input( 'shipping_paynow_tcat_weight', __( '預設包裹重量（公斤）', 'ys-cart-paynow' ), (string) $ec->get_setting( 'shipping_paynow_tcat_weight', '5' ), __( '黑貓建單一律送這個重量，不使用商品重量。留空為 5 公斤；PayNow 上限 20 公斤。', 'ys-cart-paynow' ), 'number', [ 'min' => '0.01', 'max' => '20', 'step' => '0.01', 'inputmode' => 'decimal' ] );
+				self::render_tcat_temperature( $temperature_kept );
 				YSAdminLayoutPartial::stack_close();
 				YSAdminSurfacePartial::close();
 				self::render_methods();

@@ -26,6 +26,26 @@ class YSPaynowShippingTcat extends YSPaynowShipping {
 		self::TEMP_FROZEN  => '0003',
 	];
 
+	/** 沒有存過運費時，各溫層收的基本運費。 */
+	private const DEFAULT_BASE_FEES = [
+		self::TEMP_NORMAL  => '100',
+		self::TEMP_CHILLED => '150',
+		self::TEMP_FROZEN  => '180',
+	];
+
+	/**
+	 * 重量加價門檻（公斤）、每公斤加價、離島加價：沒有存過時的值。
+	 * 核心把商品重量與收件地址交給 calculate_cost() 時才會加（訂閱的續約報價）；一般結帳只交商品小計，不會加，所以設定頁不放這三格。
+	 */
+	private const SURCHARGE_DEFAULTS = [
+		'weight_surcharge_threshold' => '5',
+		'weight_surcharge_per_kg'    => '15',
+		'island_surcharge'           => '0',
+	];
+
+	/** 記號：「物流設置」的運費欄已經接手，欄裡的數字就是實收。1.1.24 以前那一欄存了什麼都不影響收費。 */
+	private const BASE_FEE_TAKEN_OVER = 'base_fee_taken_over';
+
 	public function calculate_cost( array $cart_items, array $address = [] ): float {
 		$subtotal       = $this->calculate_subtotal( $cart_items );
 		$free_threshold = $this->get_free_threshold();
@@ -33,12 +53,75 @@ class YSPaynowShippingTcat extends YSPaynowShipping {
 			return $this->get_island_surcharge( $address );
 		}
 
-		$temperature      = $this->get_current_temperature();
-		$base_fee         = (float) $this->get_option( 'base_fee_' . $temperature, $this->get_default_base_fee( $temperature ) );
 		$weight_surcharge = $this->calculate_weight_surcharge( $cart_items );
 		$island_surcharge = $this->get_island_surcharge( $address );
 
-		return round( $base_fee + $weight_surcharge + $island_surcharge, 0 );
+		return round( $this->base_fee() + $weight_surcharge + $island_surcharge, 0 );
+	}
+
+	/**
+	 * 沒有存過基本運費時的實收金額，核心「物流設置」也顯示這個數字。
+	 * 以前直接存過這個溫層的運費（base_fee_normal／chilled／frozen）就是那個金額，沒有就用預設。
+	 */
+	public function default_base_fee( string $temperature = '' ): float {
+		if ( ! isset( self::DEFAULT_BASE_FEES[ $temperature ] ) ) {
+			$temperature = $this->get_current_temperature();
+		}
+
+		return round( (float) $this->get_option( 'base_fee_' . $temperature, self::DEFAULT_BASE_FEES[ $temperature ] ), 0 );
+	}
+
+	/**
+	 * 「物流設置」那一格算數的金額；沒有存過或是空白時回 null，照 default_base_fee() 收。
+	 *
+	 * 還沒接手時（見 take_over_base_fee()），那一格的 0 是舊版畫面自己顯示出來的，不是店家要免運費；
+	 * 直接存過目前溫層的運費時，實收的是那個金額。兩種也回 null，和接手後寫進去的金額相同，接手前後收的不會變。
+	 */
+	public function stored_base_fee(): ?float {
+		$stored = $this->get_option( 'base_fee', null );
+		if ( ! is_scalar( $stored ) || '' === trim( (string) $stored ) ) {
+			return null;
+		}
+		if ( ! $this->base_fee_taken_over()
+			&& ( (float) $stored <= 0 || null !== $this->get_option( 'base_fee_' . $this->get_current_temperature(), null ) ) ) {
+			return null;
+		}
+
+		return (float) $stored;
+	}
+
+	/** 實收的基本運費。 */
+	private function base_fee(): float {
+		return $this->stored_base_fee() ?? $this->default_base_fee();
+	}
+
+	private function base_fee_taken_over(): bool {
+		return '1' === (string) $this->get_option( self::BASE_FEE_TAKEN_OVER, '0' );
+	}
+
+	/**
+	 * 升級時接手「物流設置」的運費欄，只做一次：存成 0、空白，或另外存過溫層運費的，把現在實收的金額寫進那一格；
+	 * 填過大於 0 的留著。做完寫記號，之後店家填 0 就是 0。寫不進去、或別的請求剛好改了那一格時不寫記號，下次再做。
+	 */
+	public static function take_over_base_fee(): void {
+		$method = new self();
+		if ( $method->base_fee_taken_over() ) {
+			return;
+		}
+
+		$store  = \YangSheep\Ecommerce\YSEcommerce::get_instance();
+		$prefix = 'shipping_' . $method->id . '_';
+		$stored = $method->get_option( 'base_fee', null );
+		$fee    = (string) (int) $method->base_fee();
+		if ( is_scalar( $stored ) && $fee !== (string) $stored ) {
+			$written = method_exists( $store, 'compare_and_set_setting' )
+				? 'written' === $store->compare_and_set_setting( $prefix . 'base_fee', (string) $stored, $fee )
+				: false !== $store->update_setting( $prefix . 'base_fee', $fee );
+			if ( ! $written ) {
+				return;
+			}
+		}
+		$store->update_setting( $prefix . self::BASE_FEE_TAKEN_OVER, '1' );
 	}
 
 	public function supports_cvs_selection(): bool {
@@ -76,7 +159,7 @@ class YSPaynowShippingTcat extends YSPaynowShipping {
 
 	public function get_settings_fields(): array {
 		$fields = parent::get_settings_fields();
-		unset( $fields['base_fee'] );
+		$fields['base_fee']['default'] = (string) (int) $this->default_base_fee();
 
 		$fields['temperature'] = [
 			'type'    => 'select',
@@ -85,58 +168,37 @@ class YSPaynowShippingTcat extends YSPaynowShipping {
 			'options' => self::TEMP_LABELS,
 			'desc'    => '此物流方法預設使用的宅配溫層。',
 		];
-		$fields['base_fee_normal'] = [
-			'type'    => 'number',
-			'label'   => '常溫運費',
-			'default' => '100',
-			'desc'    => '常溫宅配基本運費。',
-		];
-		$fields['base_fee_chilled'] = [
-			'type'    => 'number',
-			'label'   => '冷藏運費',
-			'default' => '150',
-			'desc'    => '冷藏宅配基本運費。',
-		];
-		$fields['base_fee_frozen'] = [
-			'type'    => 'number',
-			'label'   => '冷凍運費',
-			'default' => '180',
-			'desc'    => '冷凍宅配基本運費。',
-		];
 		$fields['weight_surcharge_threshold'] = [
 			'type'    => 'number',
 			'label'   => '重量加價門檻（kg）',
-			'default' => '5',
+			'default' => self::SURCHARGE_DEFAULTS['weight_surcharge_threshold'],
 			'desc'    => '超過此重量後開始加收運費。',
 		];
 		$fields['weight_surcharge_per_kg'] = [
 			'type'    => 'number',
 			'label'   => '每公斤加價',
-			'default' => '15',
+			'default' => self::SURCHARGE_DEFAULTS['weight_surcharge_per_kg'],
 			'desc'    => '超過重量門檻後，每公斤加收的金額。',
 		];
 		$fields['island_surcharge'] = [
 			'type'    => 'number',
 			'label'   => '離島加價運費',
-			'default' => '0',
+			'default' => self::SURCHARGE_DEFAULTS['island_surcharge'],
 			'desc'    => '離島地址額外加收的運費。',
 		];
 
 		return $fields;
 	}
 
-	private function get_default_base_fee( string $temperature ): int {
-		return match ( $temperature ) {
-			self::TEMP_CHILLED => 150,
-			self::TEMP_FROZEN  => 180,
-			default            => 100,
-		};
+	/** 重量加價門檻、每公斤加價、離島加價目前的值（沒有存過時是預設）。 */
+	private function get_surcharge( string $option ): float {
+		return (float) $this->get_option( $option, self::SURCHARGE_DEFAULTS[ $option ] );
 	}
 
 	private function calculate_weight_surcharge( array $cart_items ): float {
 		$total_weight = $this->calculate_total_weight( $cart_items );
-		$threshold    = (float) $this->get_option( 'weight_surcharge_threshold', 5 );
-		$per_kg       = (float) $this->get_option( 'weight_surcharge_per_kg', 15 );
+		$threshold    = $this->get_surcharge( 'weight_surcharge_threshold' );
+		$per_kg       = $this->get_surcharge( 'weight_surcharge_per_kg' );
 
 		if ( $total_weight <= $threshold || $per_kg <= 0 ) {
 			return 0.0;
@@ -167,6 +229,6 @@ class YSPaynowShippingTcat extends YSPaynowShipping {
 			$is_island        = in_array( $postcode, $island_postcodes, true );
 		}
 
-		return $is_island ? (float) $this->get_option( 'island_surcharge', 0 ) : 0.0;
+		return $is_island ? $this->get_surcharge( 'island_surcharge' ) : 0.0;
 	}
 }

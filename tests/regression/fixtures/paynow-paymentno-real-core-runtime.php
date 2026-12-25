@@ -92,7 +92,8 @@ namespace {
             throw new \RuntimeException('Unhandled offline read: ' . $sql);
         }
         public function get_results(string $query, $output = null): array { $row = $this->get_row($query); return null === $row ? [] : [ $output === ARRAY_A ? (array)$row : $row ]; }
-        public function get_var(string $query) { [$sql,$args]=$this->bound($query);if(str_contains($sql,'GET_LOCK')){return '1';}if(str_contains($sql,'RELEASE_LOCK')){++$this->release_lock_calls;return $this->ready?'1':null;}$row = $this->get_row($query); $values=(array)$row;return $row ? reset($values) : null; }
+        public function get_var(string $query) { [$sql,$args]=$this->bound($query);if(str_contains($sql,'GET_LOCK')){return '1';}if(str_contains($sql,'RELEASE_LOCK')){++$this->release_lock_calls;return $this->ready?'1':null;}if(str_starts_with($sql,"SHOW TABLES LIKE '")){return substr($sql,18,-1);}if(str_contains($sql,'COUNT(*)')&&str_contains($sql,'order_logs')){$this->last_error='';return (string)count(array_filter($this->logs,static fn($x)=>(int)$x['order_id']===(int)$args[0]&&$x['action']===$args[1]&&$x['idempotency_key']===$args[2]));}if(str_contains($sql,'COUNT(*)')&&str_contains($sql,'email_logs')){$this->last_error='';return '0';}$row = $this->get_row($query); $values=(array)$row;return $row ? reset($values) : null; }
+        public function get_col(string $query):array{[$sql]=$this->bound($query);if(!str_contains($sql,'email_logs')){throw new \RuntimeException('Unhandled offline column: '.$sql);}$this->last_error='';return [];}
         public function update(string $table,array $data,array $where) {
             $rows = str_contains($table,'shipping_labels') ? 'labels' : 'orders';
             $id=(int)($where['id']??0);$row=$this->{$rows}[$id]??null;
@@ -163,6 +164,8 @@ namespace YangSheep\Ecommerce\Services\Shipping {
         public static $before_complete=null;
         public static int $depth=0;
         public static array $abandon_calls=[];
+        /** YS CART 3.0.7 起的站別判斷；空字串＝一般網站，merchant_site_clone＝從正式站複製過來的站。 */
+        public static function merchant_site_state(object $db): string { return $GLOBALS['flow_site_state']??''; }
         public static function with_order_serialization($id,$fn): array {
             if (is_callable(self::$before_complete)) { (self::$before_complete)($GLOBALS['wpdb']); self::$before_complete=null; }
             ++self::$depth;try{return ['guard'=>true,'result'=>$fn(),'serialization_release'=>'released'];}finally{--self::$depth;}
@@ -183,13 +186,24 @@ namespace YangSheep\Ecommerce\Services\Shipping {
         public function map_to_pipeline_state(string $code): ?string { return in_array($code,['8000','8500','500','11','2067'],true)?'delivered':(in_array($code,['returned','5008'],true)?'returned':null); }
         public function can_transition($from,$to,$type):bool{return $from!=='returned';}
     }
+    // flow_real_pipeline＝載入真的核心物流歷程；預設是替身。
+    if(empty($GLOBALS['flow_real_pipeline'])) {
     final class YSShippingPipelineService {
+        private static array $published=[];
         public static function publish_advance_hook(array $event):bool{$GLOBALS['pn_pipeline_hooks'][]=$event;return true;}
+        /** 同真核心（3.0.2 起）：同一個事件代號已經寫在物流歷程裡的，不再推進，只發布一次。 */
+        private static function recorded(int $id,string $to,string $reason,array $extra):?array{
+            $detail=json_decode((string)($GLOBALS['wpdb']->orders[$id]['shipping_status_detail']??''),true);
+            foreach(array_reverse(is_array($detail['history']??null)?$detail['history']:[]) as $row){if(''!==($extra['event_id']??'')&&($row['extra']['event_id']??null)===($extra['event_id']??'')&&$row['to']===$to&&$row['reason']===$reason){return ['order_id'=>$id,'from'=>$row['from'],'to'=>$to,'reason'=>$reason,'extra'=>$row['extra'],'event_id'=>$extra['event_id']];}}
+            return null;
+        }
         public static function recover_pending_hook(...$args):void{}
         public static function get_adapter($provider): FlowAdapter { return new FlowAdapter(); }
         public static function get_current_state($order): string { return (string)$order->shipping_status; }
         public static function get_method_type($order): string{return 'cvs';}
-        public static function advance($id,$to,$reason,$extra=[]):array{$db=$GLOBALS['wpdb'];$from=$db->orders[$id]['shipping_status'];$db->orders[$id]['shipping_status']=$to;return ['success'=>true,'persisted'=>true,'from'=>$from,'to'=>$to];}
+        public static function advance($id,$to,$reason,$extra=[]):array{$event=self::recorded($id,$to,$reason,$extra);if($event!==null){$once=spl_object_id($GLOBALS['wpdb']).':'.$event['event_id'];$first=!isset(self::$published[$once]);self::$published[$once]=true;if($first){self::publish_advance_hook($event);}return ['success'=>true,'from'=>$event['from'],'to'=>$to,'hook_published'=>$first];}
+            $db=$GLOBALS['wpdb'];$from=$db->orders[$id]['shipping_status'];$db->orders[$id]['shipping_status']=$to;return ['success'=>true,'persisted'=>true,'from'=>$from,'to'=>$to];}
+    }
     }
 }
 namespace YangSheep\Ecommerce\Models {
@@ -239,13 +253,18 @@ namespace YangSheep\Ecommerce\Services\Order {
         public static array $calls=[];public static $race=null;
         private $db;private function __construct($db){$this->db=$db;}
         public static function for_checkout_wpdb($db,$fence):self{return new self($db);}
+        public static function for_wpdb($db):self{return new self($db);}
         public function webhook_v3_sources_ready():bool{return false;}
         public function atomic_append_status($id,$from,$to,$source,$context=[],$mutation=[],$plan=[],$participation=[],$fingerprint=null,$guard=null,$detail_write=null,...$extra):array{
             $db=$this->db;self::$calls[]=['id'=>$id,'from'=>$from,'to'=>$to,'source'=>$source,'mutation'=>$mutation,'plan'=>$plan,'detail_write'=>$detail_write,'guard_calls'=>0];$index=array_key_last(self::$calls);
             if($detail_write!==null){throw new \RuntimeException('shipping bridge must preserve raw detail without detail_write');}
             if(is_callable(self::$race)){(self::$race)($db);self::$race=null;}
+            if($guard===null){
+                if($db->orders[$id]['status']!==$from){return ['outcome'=>'error','reason'=>'status_changed'];}
+                $db->orders[$id]=array_merge($db->orders[$id],['status'=>$to],$mutation);++$db->status_events;return ['outcome'=>'enqueued'];
+            }
             ++self::$calls[$index]['guard_calls'];
-            if(!$guard||true!==$guard($db->orders[$id])){return ['outcome'=>'error','reason'=>'guard_refused'];}
+            if(true!==$guard($db->orders[$id])){return ['outcome'=>'error','reason'=>'guard_refused'];}
             // Simulate queue contention and require a second fresh pre-write check.
             ++self::$calls[$index]['guard_calls'];
             if(true!==$guard($db->orders[$id])||$db->transition_fail){return ['outcome'=>'error','reason'=>'guard_refused'];}
@@ -255,14 +274,20 @@ namespace YangSheep\Ecommerce\Services\Order {
     }
 }
 namespace {
-    function apply_filters($name,$value,...$args){return $name==='ys_ec_shipping_requester'?$GLOBALS['flow_requester']:$value;}
+    function apply_filters($name,$value,...$args){
+        if($name==='ys_ec_shipping_carrier_adapter'&&!empty($GLOBALS['flow_real_pipeline'])&&($args[0]??'')==='paynow'){
+            if(!empty($GLOBALS['flow_adapter_fault'])){throw new \RuntimeException('synthetic adapter filter failure');}
+            return new \YangSheep\YSCartPaynow\Services\Shipping\Adapters\YSPaynowAdapter();
+        }
+        return $name==='ys_ec_shipping_requester'?$GLOBALS['flow_requester']:$value;
+    }
     function wp_timezone(){return new \DateTimeZone('Asia/Taipei');}
     function get_option($name,$default=false){return $default;}
-    final class FlowMethod {public function __construct(private string $provider){}public function get_provider():string{return $this->provider;}public function get_id():string{return 'method_'.$this->provider;}}
+    final class FlowMethod {public function __construct(private string $provider){}public function get_provider():string{return $this->provider;}public function get_id():string{return 'method_'.$this->provider;}public function get_type():string{return 'cvs';}}
     final class FlowRequester {public int $calls=0;public function query_status($trade,array $ctx=[]):array{++$this->calls;return ['success'=>true,'data'=>['ShipStatus'=>$GLOBALS['flow_code'],'ShipStatusMsg'=>'query verified']];}}
 }
 namespace YangSheep\Ecommerce\Core\Provider {final class YSProviderLifecycleState {public static function is_method_enabled(...$a):bool{return true;}}}
-namespace YangSheep\Ecommerce\Shipping {final class YSShippingRegistry {public static function get_operable($id){return new \FlowMethod($GLOBALS['flow_provider']);}}}
+namespace YangSheep\Ecommerce\Shipping {final class YSShippingRegistry {public static function get_operable($id){return new \FlowMethod($GLOBALS['flow_provider']);}public static function get($id){return new \FlowMethod($GLOBALS['flow_provider']);}}}
 namespace {
     $gate_source_root='';foreach($argv as$arg){if(str_starts_with($arg,'--core-root=')){$gate_source_root=substr($arg,12);}}if($gate_source_root===''||!is_file($gate_source_root.'/src/Services/Shipping/YSShippingDeliveryCompletion.php')){throw new \RuntimeException('HARNESS core-root required');}
     spl_autoload_register(static function($class)use($gate_source_root):void{$prefix='YangSheep\\Ecommerce\\';if(str_starts_with($class,$prefix)){$p=$gate_source_root.'/src/'.str_replace('\\','/',substr($class,strlen($prefix))).'.php';if(is_file($p)){require_once$p;}}});

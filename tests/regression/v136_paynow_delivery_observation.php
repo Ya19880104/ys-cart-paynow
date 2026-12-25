@@ -329,6 +329,14 @@ namespace {
 		query_delivered_seed('ys_ec_paynow_ship_711','8000');$observer::observe_committed_callback(41,str_repeat('a',64));
 		check([]===YSOrder::$calls && 'processing'===Db::$orders[41]['status'], 'arbitrary event id without verified receipt cannot complete order');
 	}
+	// 還沒到取貨的貨態不寫「對不上收據」；收據真的對不上才寫。
+	$unmatched=static fn():int=>count(array_filter(YSLogger::$entries,static fn($e)=>str_contains((string)$e[2],'對不上這張訂單的貨態收據')));
+	seed(['shipping_status'=>'arrived_at_store']);$r=deliver('5000');$replay=deliver('5000');
+	check(200===$r->status && 200===$replay->status && 0===$unmatched() && 'processing'===Db::$orders[41]['status'], 'arrived at store: no unmatched-receipt entry, order untouched');
+	if(method_exists($observer,'observe_committed_callback')){
+		$observer::observe_committed_callback(41,str_repeat('a',64));
+		check(1===$unmatched(), 'an event without a matching receipt is still reported');
+	}
 	echo json_encode(['pass'=>$pass,'fail'=>$fail,'boundary'=>'actual callback/consumer; finite synthetic Core/DB; query post-state seeded'],JSON_UNESCAPED_SLASHES)."\n";
 	exit($fail>0?1:0);
 }

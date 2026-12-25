@@ -2,7 +2,7 @@
 /**
  * 店家、顧客與記錄看得到的句子：寫發生什麼事和下一步，不寫「還沒確認」這類話，不叫人聯絡誰。
  *
- * 只讀原始碼的字串常值（註解不算），另核對這版改寫的句子和 CHANGELOG 第一段。
+ * 只讀原始碼的字串常值（註解不算），另核對這版改寫的句子和 CHANGELOG 的 1.1.24 那一段。
  * 用法：php v153_paynow_message_copy_contract.php [外掛根目錄]
  */
 declare(strict_types=1);
@@ -45,19 +45,19 @@ foreach ( [
 }
 
 $changelog = str_replace( "\r\n", "\n", (string) file_get_contents( $root . '/CHANGELOG.md' ) );
-$first     = preg_match( '/^## \[[^\n]*\n.*?(?=^## \[)/ms', $changelog, $match ) ? $match[0] : '';
-$check( 'CHANGELOG first section states the upgrade notes', str_contains( $first, '免運門檻' ) && str_contains( $first, '先更新核心' ) );
+$section_1124     = preg_match( '/^## \[1\.1\.24\][^\n]*\n.*?(?=^## \[)/ms', $changelog, $match ) ? $match[0] : '';
+$check( 'CHANGELOG 1.1.24 section states the upgrade notes', str_contains( $section_1124, '免運門檻' ) && str_contains( $section_1124, '先更新核心' ) );
 // 作廢與訪客 Email 必填要的核心能力從 3.0.2.1.7 開始有，但 3.0.2.1.7 沒有公開發布；店家拿得到的是 3.0.5，所以寫 3.0.5。
-$check( 'CHANGELOG first section names the published core 3.0.5', 4 === substr_count( $first, '核心 3.0.5' ) && ! str_contains( $first, '3.0.2.1.7' ), substr_count( $first, '核心 3.0.5' ) );
+$check( 'CHANGELOG 1.1.24 section names the published core 3.0.5', 4 === substr_count( $section_1124, '核心 3.0.5' ) && ! str_contains( $section_1124, '3.0.2.1.7' ), substr_count( $section_1124, '核心 3.0.5' ) );
 // 核心 3.0.2.1.6 要物流商取消成功才建新單，1.1.24 在沒有人工作廢政策的核心不送作廢，所以這兩項在 3.0.2.1.6 會被擋下。
-$check( 'CHANGELOG first section says rebuild and store reselection need core 3.0.5', str_contains( $first, '「重新取單」與「重選超商」需要 YS CART 核心 3.0.5 以上。核心還在 3.0.2.1.6 時，這兩項會被擋下，請先更新核心。' ) );
+$check( 'CHANGELOG 1.1.24 section says rebuild and store reselection need core 3.0.5', str_contains( $section_1124, '「重新取單」與「重選超商」需要 YS CART 核心 3.0.5 以上。核心還在 3.0.2.1.6 時，這兩項會被擋下，請先更新核心。' ) );
 // 1.1.24 在任何核心上，取消訂單都不會作廢 PayNow 物流單：3.0.2.1.6 會呼叫外掛但外掛回 unsupported 不送出；3.0.5 只記一則手動作廢提醒，不呼叫外掛。
 // 第一段要把 1.1.20～1.1.22 寫過的作廢、重新取單、重選超商與取消訂單連動收回到這一段，不能讓舊段的「搭配 3.0.2.1.6 可用」繼續成立。
-$check( 'CHANGELOG first section overrides cancel, rebuild, reselection and order-cancel linkage from 1.1.20-1.1.22', str_contains( $first, '其中作廢物流單、重新取單、重選超商與取消訂單連動以這一段為準：作廢物流單、重新取單與重選超商需要核心 3.0.5；' ) );
-$check( 'CHANGELOG first section says cancelling an order does not void the PayNow label', str_contains( $first, '取消訂單不會自動作廢 PayNow 物流單，7-ELEVEN、萊爾富物流單要作廢請在物流資訊卡按「作廢物流單」，全家、黑貓請到 PayNow 後台作廢。' ) );
+$check( 'CHANGELOG 1.1.24 section overrides cancel, rebuild, reselection and order-cancel linkage from 1.1.20-1.1.22', str_contains( $section_1124, '其中作廢物流單、重新取單、重選超商與取消訂單連動以這一段為準：作廢物流單、重新取單與重選超商需要核心 3.0.5；' ) );
+$check( 'CHANGELOG 1.1.24 section says cancelling an order does not void the PayNow label', str_contains( $section_1124, '取消訂單不會自動作廢 PayNow 物流單，7-ELEVEN、萊爾富物流單要作廢請在物流資訊卡按「作廢物流單」，全家、黑貓請到 PayNow 後台作廢。' ) );
 $section_1122 = preg_match( '/^## \[1\.1\.22\][^\n]*\n.*?(?=^## \[)/ms', $changelog, $match_1122 ) ? $match_1122[0] : '';
 $check( 'CHANGELOG 1.1.22 defers cancel, rebuild and order-cancel linkage to 1.1.24', str_contains( $section_1122, '作廢物流單、未交寄重新取單與取消訂單連動，以 1.1.24 段為準。' ) && ! str_contains( $section_1122, '作廢物流單需要的核心版本' ), $section_1122 );
-$check( 'CHANGELOG first section says creation still needs Status S', str_contains( $first, 'Status=S' ) && ! str_contains( $first, '建單回覆沒有 Status' ) );
+$check( 'CHANGELOG 1.1.24 section says creation still needs Status S', str_contains( $section_1124, 'Status=S' ) && ! str_contains( $section_1124, '建單回覆沒有 Status' ) );
 $check( 'CHANGELOG has no open question', ! str_contains( $changelog, '待確認' ) );
 // 寫成「核心 x.y.z」的版本都要是店家拿得到的公開版；3.0.2.1.5 併進 3.0.2.1.6 公開，3.0.2.1.7 併進 3.0.5，都沒有單獨發布。
 preg_match_all( '/核心 ([0-9]+(?:\.[0-9]+)+)/u', $changelog, $core_versions );

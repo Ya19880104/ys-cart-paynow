@@ -74,6 +74,12 @@ foreach([['missing payment',false,null],['paid prepaid',false,'2026-12-11 15:30:
     gate_check("$name keeps the genuine prepayment completion policy",$reply->status===200&&$db->orders[7]['status']===($paid===null?'processing':'completed')&&$db->orders[7]['paid_at']===$paid&&pn_financial($db)===$financial&&$db->status_events===($paid===null?0:1));
 }
 
+// 每一種還沒到取貨的貨態：收得到、寫收據，不寫「對不上收據」，訂單不完成。
+foreach(['0101','5000','5202','9999']as$code){
+    $db=pn_seed();pn_native_seed($db);$reply=Callback::handle(new WP_REST_Request(array_replace(pn_vendor(),['PayNowLogisticCode'=>$code])));
+    gate_check("$code before pickup writes its receipt and no unmatched-receipt entry",$reply->status===200&&pn_receipt($db)!==null&&$db->orders[7]['status']==='processing'&&[]===array_filter($GLOBALS['flow_logs'],static fn($row)=>str_contains((string)($row[1][1]??''),'對不上')));
+}
+
 // Recheck postcommit evidence through the real consumer and real Core, rather than trusting a seed shape.
 $db=pn_seed();$db->transition_fail=true;pn_callback($db);$receipt=pn_receipt($db);$db->transition_fail=false;
 if($receipt!==null){

@@ -45,6 +45,8 @@ final class Plugin {
 	public function init(): void {
 		PaynowSettings::register();
 		YSPaynowCredentials::ensure_status_token();
+		// 後台儲存與結帳都在 init 之後，所以黑貓的運費欄一定先接手好。
+		add_action( 'init', [ $this, 'take_over_tcat_base_fee' ] );
 		add_filter( 'rest_pre_serve_request', [ self::class, 'serve_callback_response' ], 10, 4 );
 
 		add_filter( 'ys_ec_provider_manifests', [ $this, 'register_manifest' ], 10, 1 );
@@ -60,6 +62,13 @@ final class Plugin {
 		add_action( 'ys_ec_pipeline_state_advanced', [ YSPaynowPickupCompletion::class, 'handle' ], 10, 6 );
 		// 核心 3.0.2.1.3 起訂單頁顯示「上次建立物流單失敗：{原因}」；PayNow 的單從外掛記錄寫出 PayNow 回了什麼。舊核心沒有這個 filter，不會被呼叫。
 		add_filter( 'ys_ec_shipment_failure_reason', [ YSPaynowFailureReason::class, 'filter' ], 10, 3 );
+	}
+
+	/** 黑貓宅配啟用時，把「物流設置」的運費欄接手成實收金額，只做一次。沒有啟用時那一欄不會出現，等啟用再做。 */
+	public function take_over_tcat_base_fee(): void {
+		if ( $this->is_paynow_method_enabled( 'ys_ec_paynow_ship_tcat' ) ) {
+			YSPaynowShippingTcat::take_over_base_fee();
+		}
 	}
 
 	/** 登記物流必填顧客 Email 的方式；保留其他外掛已登記的 ID。 */
@@ -203,6 +212,7 @@ final class Plugin {
 		$shipping_id = sanitize_key( (string) ( $params['shipping_id'] ?? '' ) );
 		$cart_scope  = self::sanitize_cart_scope( (string) ( $params['cart_scope'] ?? 'default' ) );
 		$return_url  = esc_url_raw( (string) ( $params['return_url'] ?? '' ) );
+		$in_admin    = 'admin' === ( $params['context'] ?? '' );
 
 		if ( '' === $shipping_id ) {
 			return YSRestResponder::error( 'missing_shipping_id', '缺少物流方式 ID。' );
@@ -212,13 +222,28 @@ final class Plugin {
 			return YSRestResponder::error( 'shipping_method_disabled', 'PayNow 物流方式尚未啟用。' );
 		}
 
-		$result = YSPaynowStoreSelector::build_map_form_data( $shipping_id, $cart_scope, $return_url );
+		$result = YSPaynowStoreSelector::build_map_form_data( $shipping_id, $cart_scope, $return_url, $in_admin ? 'admin' : '', $in_admin ? self::store_map_order_id( $request, $params ) : 0 );
 
 		if ( $result ) {
 			return YSRestResponder::success( 'map_url_ready', '', $result );
 		}
 
 		return YSRestResponder::error( 'map_url_failed', 'PayNow API 設定尚未完成。' );
+	}
+
+	/**
+	 * 後台訂單頁更換門市，是替哪一張訂單開的地圖。請求沒有帶訂單編號時，從按下去的那一頁的網址取。
+	 * 這個編號只跟著門市交回訂單頁，讓它核對還是不是同一張訂單；不拿來讀寫訂單。取不到時是 0。
+	 *
+	 * @param array<string,mixed> $params
+	 */
+	private static function store_map_order_id( \WP_REST_Request $request, array $params ): int {
+		if ( is_scalar( $params['order_id'] ?? null ) && absint( $params['order_id'] ) > 0 ) {
+			return absint( $params['order_id'] );
+		}
+
+		parse_str( (string) wp_parse_url( (string) $request->get_header( 'referer' ), PHP_URL_QUERY ), $page );
+		return 'ys-ec-orders' === ( $page['page'] ?? '' ) && is_string( $page['id'] ?? null ) ? absint( $page['id'] ) : 0;
 	}
 
 	private static function sanitize_cart_scope( string $scope ): string {

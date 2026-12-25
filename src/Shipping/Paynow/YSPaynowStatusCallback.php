@@ -121,22 +121,29 @@ final class YSPaynowStatusCallback {
 			$key   = hash( 'sha256', $meta );
 			$seen  = self::receipt( $tx, $logs, $order_id, $key );
 			if ( [] !== $seen ) {
-				if ( 1 !== count( $seen ) || ! self::same_meta( $seen[0]['meta'] ?? null, $facts ) || ! $tx->commit()->success ) {
+				if ( 1 !== count( $seen ) || ! self::same_meta( $seen[0]['meta'] ?? null, $facts ) ) {
+					throw new \RuntimeException( 'receipt_unproven' );
+				}
+				$current = self::core_settles_events() ? self::current_progress( $tx, $labels, $order_rows[0] ?? null, $lookup[0], $fields, $payment_bound ) : null;
+				if ( ! $tx->commit()->success ) {
 					throw new \RuntimeException( 'receipt_unproven' );
 				}
 				// 此事件早已處理；之後換單或取消不能令舊事件重新施作。
 				// 具備 pending 管理的核心可核對真 history，補發尚未完成的 hook。
 				YSOrder::forget( $order_id );
+				$recovered = null;
 				if ( [] !== $order_rows && method_exists( YSShippingPipelineService::class, 'recover_pending_hook' ) ) {
-					YSShippingPipelineService::recover_pending_hook( $order_id, $key, true );
+					$recovered = YSShippingPipelineService::recover_pending_hook( $order_id, $key, true );
+				}
+				// 這次沒有補發的（先前發過，或進度沒變、沒有轉換可發）：還是目前的進度就請核心再看一次訂單狀態。
+				if ( null !== $current && in_array( $recovered['status'] ?? '', [ 'already_published', 'not_found' ], true ) ) {
+					self::settle_in_core( $order_id, $current, self::event_extra( $lookup[0], $fields, $key ), false );
 				}
 				self::resume_completion( $order_id, $key, $db, $completion_scope );
 				return self::reply( 200 );
 			}
-			// 與核心相同：建立時間優先、同時間以 id 決勝，NULL 視為最舊。
-			$label_rows = self::read( $tx, "SELECT /* paynow_label_lock */ * FROM `{$labels}` WHERE order_id = ? AND is_cancelled = 0 AND status <> 'cancelled' ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE", 'i', [ $order_id ] );
 			$order = $order_rows[0] ?? null;
-			$label = $label_rows[0] ?? null;
+			$label = self::current_label( $tx, $labels, $order_id );
 			if ( ! is_array( $order ) || ! is_array( $label ) || ! self::bound( $order, $label, $lookup[0], $fields, $payment_bound ) ) {
 				// 物流重新建立＝放掉舊單：已取消或已被新物流單取代的舊單，回呼只記錄、回 OK，不改訂單、不改目前的物流單。
 				$released = self::released( $lookup[0], $label );
@@ -164,7 +171,7 @@ final class YSPaynowStatusCallback {
 				if ( ! is_array( $detail ) || ( isset( $detail['history'] ) && ! is_array( $detail['history'] ) ) ) {
 					throw new \RuntimeException( 'detail_invalid' );
 				}
-				$extra = [ 'label_id' => (int) $label['id'], 'raw_carrier_status' => $fields['PayNowLogisticCode'], 'event_id' => $key ];
+				$extra = self::event_extra( $label, $fields, $key );
 				if ( $from !== $target ) {
 					$transition = [ 'from' => $from, 'to' => $target, 'reason' => 'webhook_paynow', 'extra' => $extra, 'time' => $now ];
 					if ( method_exists( YSShippingPipelineService::class, 'recover_pending_hook' ) ) {
@@ -215,7 +222,9 @@ final class YSPaynowStatusCallback {
 				return self::reply( 503 );
 			}
 			YSOrder::forget( $order_id );
-			if ( [] !== $hook ) {
+			if ( $advance && self::core_settles_events() ) {
+				self::settle_in_core( $order_id, $target, $extra, [] !== $hook );
+			} elseif ( [] !== $hook ) {
 				YSShippingPipelineService::publish_advance_hook( $hook );
 			}
 			if ( [] === $hook || class_exists( '\YangSheep\Ecommerce\Services\Shipping\YSShippingDeliveryCompletion' ) ) {
@@ -231,6 +240,42 @@ final class YSPaynowStatusCallback {
 			error_log( '[YS-EC] [warning] [paynow_shipping] PayNow 貨態通知這次沒有處理完成，已回覆 503 讓 PayNow 重送。' );
 			return self::reply( 503 );
 		}
+	}
+
+	/** 核心的 advance() 能不能認出已經寫在物流歷程裡的同一個事件（3.0.2 起，和補發入口同一版加入）。不能就照舊只請它發布。 */
+	private static function core_settles_events(): bool {
+		return method_exists( YSShippingPipelineService::class, 'advance' ) && method_exists( YSShippingPipelineService::class, 'recover_pending_hook' );
+	}
+
+	/** 物流歷程上這個事件的附加資料；交給核心時要完全相同，核心才認得出是同一筆。 */
+	private static function event_extra( array $label, array $fields, string $key ): array {
+		return [ 'label_id' => (int) $label['id'], 'raw_carrier_status' => $fields['PayNowLogisticCode'], 'event_id' => $key ];
+	}
+
+	/**
+	 * 訂單、物流單、收據都寫好之後，帶同一個事件代號交給核心：進度剛改變的由核心發布；進度沒變的，訂單還停在等待出貨時由核心補正。
+	 * 核心不會再寫一次進度。核心丟例外、或讀不到剛寫好的那一筆時往外丟：回 503，PayNow 重送時從同一個事件接著做。
+	 */
+	private static function settle_in_core( int $order_id, string $target, array $extra, bool $changed ): void {
+		$result = YSShippingPipelineService::advance( $order_id, $target, 'webhook_paynow', $extra );
+		if ( $changed && ( ! isset( $result['hook_published'] ) || isset( $result['hook_publish_status'] ) ) ) {
+			throw new \RuntimeException( 'advance_unconfirmed' );
+		}
+	}
+
+	/** 重送的通知講的還是訂單目前的物流進度、目前的物流單時，回那個進度；不是就回 null。 */
+	private static function current_progress( $tx, string $labels, ?array $order, array $bound_label, array $fields, bool $payment_bound ): ?string {
+		$target = ( new YSPaynowAdapter() )->map_to_pipeline_state( $fields['PayNowLogisticCode'] );
+		if ( null === $order || null === $target || $target !== ( $order['shipping_status'] ?? null ) ) {
+			return null;
+		}
+		$label = self::current_label( $tx, $labels, (int) $order['id'] );
+		return null !== $label && self::bound( $order, $label, $bound_label, $fields, $payment_bound ) ? $target : null;
+	}
+
+	/** 訂單目前的物流單。與核心相同：建立時間優先、同時間以 id 決勝，NULL 視為最舊。 */
+	private static function current_label( $tx, string $labels, int $order_id ): ?array {
+		return self::read( $tx, "SELECT /* paynow_label_lock */ * FROM `{$labels}` WHERE order_id = ? AND is_cancelled = 0 AND status <> 'cancelled' ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE", 'i', [ $order_id ] )[0] ?? null;
 	}
 
 	/** 已提交收據的觀察可續辦完成訂單；同狀態回傳不偽造 pipeline 轉換，重送也不重做狀態效果。 */

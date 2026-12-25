@@ -6,6 +6,7 @@ namespace YangSheep\Ecommerce {
         public static array $settings=[];
         public static function get_instance(): self { return new self(); }
         public function get_setting($key,$default='') { return self::$settings[$key]??$default; }
+        public function update_setting($key,$value): bool { self::$settings[$key]=(string)$value;return true; }
     }
 }
 namespace YangSheep\Ecommerce\Settings {
@@ -41,14 +42,14 @@ namespace {
     $source=$argv[1]??dirname(__DIR__,2);$core='';$tcat_only=in_array('--tcat-only',$argv,true);
     foreach($argv as $arg) { if(str_starts_with($arg,'--core-root='))$core=substr($arg,12); }
     if(!is_file($core.'/src/Services/Checkout/YSGuestEmailPolicy.php')) { fwrite(STDERR,"HARNESS_PREREQUISITE --core-root required\n");exit(2); }
-    $filters=[];$calls=[];$pass=0;$fail=0;
+    $filters=[];$actions=[];$calls=[];$pass=0;$fail=0;
     final class WP_Error { public function __construct(public string $code='',public string $message='') {} }
     function __($value,$domain=null) { return $value; }
     function sanitize_text_field($value): string { return trim(strip_tags((string)$value)); }
     function sanitize_key($value): string { return preg_replace('/[^a-z0-9_\-]/','',strtolower((string)$value)); }
     function get_option($key,$default=false) { return 'ys_cart_paynow_status_token'===$key?str_repeat('S',64):$default; }
     function add_filter($hook,$callback,$priority=10,$accepted=1): bool { $GLOBALS['filters'][$hook][]=$callback;return true; }
-    function add_action(...$args): bool { return true; }
+    function add_action($hook,$callback,$priority=10,$accepted=1): bool { $GLOBALS['actions'][$hook][]=$callback;return true; }
     function apply_filters($hook,$value,...$args) { foreach($GLOBALS['filters'][$hook]??[] as $fn)$value=$fn($value,...$args);return $value; }
     function wp_json_encode($value,$flags=0) { return json_encode($value,$flags); }
     function is_wp_error($value): bool { return $value instanceof WP_Error; }
@@ -68,6 +69,16 @@ namespace {
     $ids=['ys_ec_paynow_ship_711','ys_ec_paynow_ship_family','ys_ec_paynow_ship_hilife','ys_ec_paynow_ship_tcat'];
     foreach($ids as $id)EC::$settings['shipping_'.$id.'_enabled']='1';
     Plugin::instance()->init();
+    // 黑貓的「物流設置」運費欄在 init 接手一次；沒有啟用時不動。
+    $fee='shipping_ys_ec_paynow_ship_tcat_base_fee';$on='shipping_ys_ec_paynow_ship_tcat_enabled';
+    $wp_init=static function() use(&$actions): void { foreach($actions['init']??[] as $fn)$fn(); };
+    $kept=EC::$settings;EC::$settings[$fee]='0';EC::$settings[$on]='0';$wp_init();
+    check('WordPress init leaves the TCAT base fee alone while the method is off',$kept===array_diff_key(array_replace(EC::$settings,[$on=>'1']),[$fee=>1]) && '0'===EC::$settings[$fee]);
+    EC::$settings[$on]='1';$wp_init();
+    check('WordPress init takes the TCAT base fee over once the method is on','100'===EC::$settings[$fee]);
+    EC::$settings[$fee]='0';$wp_init();
+    check('a zero typed after the takeover stays zero','0'===EC::$settings[$fee]);
+    EC::$settings=$kept;
     if(!$tcat_only) {
         $registered=apply_filters('ys_ec_guest_email_required_shipping_methods',['ys_ec_third_party_ship']);
         check('actual plugin init preserves another extension and registers four current PayNow IDs',array_merge(['ys_ec_third_party_ship'],$ids)===$registered);
